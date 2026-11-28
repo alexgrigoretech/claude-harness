@@ -1224,13 +1224,13 @@ class PRReviewTest(unittest.TestCase):
                     self.assertEqual(os.environ["CLAUDE_CODE_ENTRYPOINT"], "cli")
 
     def test_codex_fallback_model(self):
-        self.assertEqual(runner.configured_codex_model(self.home), "gpt-6.1-sol")
+        self.assertEqual(runner.configured_codex_model(self.home), "gpt-6.2-sol")
         local = self.home / ".claude" / "local"
         local.mkdir(parents=True)
         for machine in ({}, {"codex_model": " "}, {"codex_model": 123}, []):
             with self.subTest(machine=machine):
                 (local / "machine.json").write_text(json.dumps(machine), encoding="utf-8")
-                self.assertEqual(runner.configured_codex_model(self.home), "gpt-6.1-sol")
+                self.assertEqual(runner.configured_codex_model(self.home), "gpt-6.2-sol")
 
     def test_claude_and_kimi_resolve_from_path(self):
         directory = self.root / "reviewer-bin"

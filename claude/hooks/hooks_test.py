@@ -1,4 +1,5 @@
 import contextlib
+import errno
 import hashlib
 import importlib.util
 import io
@@ -35,11 +36,11 @@ def repository_root():
 
 
 REPO = repository_root()
-TEST_MACHINE = os.environ.get("HARNESS_TEST_MACHINE") or sorted(
+BUNDLE_BUILD_TESTS = (REPO / "bundle-terms.txt").is_file()
+TEST_MACHINE = os.environ.get("HARNESS_TEST_MACHINE") or ("fixture" if BUNDLE_BUILD_TESTS else sorted(
     path.stem for path in (REPO / "machines").glob("*.json")
     if not path.name.endswith(".local.json")
-)[0]
-BUNDLE_BUILD_TESTS = (REPO / "bundle-terms.txt").is_file()
+)[0])
 
 
 class SkillImplementerTests(unittest.TestCase):
@@ -2848,6 +2849,779 @@ class ContextSaveNudgeTests(HookCase):
         self.assertEqual(errors.getvalue(), "context-save-nudge: read failed second line\n")
 
 
+class TurnProgressTests(HookCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(dir=self.home)
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.progress = self.home / ".claude" / "local" / "progress"
+        self.state_path = self.progress / "sample-session.json"
+        self.env_path = self.state_path.with_suffix(".env")
+        self.log = self.progress / "log.jsonl"
+
+    def event(self, name, *, limit=3.0, **payload):
+        return self.run_hook("turn_progress.py", {
+            "hook_event_name": name, "session_id": "sample-session", **payload,
+        }, limit=limit)
+
+    def cli(self, *args):
+        return subprocess.run(
+            [sys.executable, str(HOOK_DIR / "turn_progress.py"), "set", *args],
+            env={**os.environ, "CLAUDE_HOOKS_HOME": str(self.home)},
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=5,
+        )
+
+    def set_progress(self, *args):
+        result = self.cli("--session", "sample-session", *args)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def fields(self):
+        return dict(line.split("=", 1) for line in self.env_path.read_text(encoding="utf-8").splitlines())
+
+    def test_prompt_submit_creates_state_and_emits_context(self):
+        prompt = '<command-args label="value > here">one  two three</command-args>\nfour five six seven eight nine ten eleven twelve'
+        result = self.event("UserPromptSubmit", prompt=prompt)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = json.loads(result.stdout)["hookSpecificOutput"]
+        self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+        flags = "--session sample-session --desc <ten words> --steps <done>/<total> --minutes <left>"
+        self.assertIn(Path(sys.executable).as_posix(), output["additionalContext"])
+        self.assertIn((HOOK_DIR / "turn_progress.py").as_posix(), output["additionalContext"])
+        self.assertIn(f" set {flags}\" at the start and when a step finishes; add --waiting", output["additionalContext"])
+        description = "one two three four five six seven eight nine ten"
+        state = read_json_test(self.state_path)
+        self.assertEqual(state["description"], description)
+        self.assertIsNone(state["first_estimate_minutes"])
+        self.assertEqual(self.fields(), {
+            "STATE": "working", "DESC": description, "STARTED_AT": str(state["started_at"]),
+            "FINISHED_AT": "", "STEPS_DONE": "0", "STEPS_TOTAL": "0", "ETA_AT": "",
+            "UPDATED_AT": str(state["started_at"]),
+        })
+
+    def test_notification_prompts_preserve_live_states_and_start_fresh_otherwise(self):
+        import turn_progress
+
+        stale = self.progress / "stale.json"
+        atomic_write_text(stale, "{}")
+        now = int(time.time())
+        old = now - 8 * 86400
+        os.utime(stale, (old, old))
+        for prompt in (
+            "<task-notification> <task-id>example</task-id>", "<system-reminder> example",
+            "<agent-message> example", 'Another Claude session sent a message. <agent-message from="x">example</agent-message>',
+        ):
+            for status in ("working", "waiting", "done", None):
+                with self.subTest(prompt=prompt, state=status):
+                    if status is None:
+                        self.state_path.unlink()
+                        self.env_path.unlink()
+                    else:
+                        state = {
+                            "state": status, "description": "existing prompt", "started_at": now - 120,
+                            "finished_at": now - 60 if status == "done" else None,
+                            "steps_done": 2, "steps_total": 5, "first_estimate_minutes": 10,
+                            "minutes": 6, "estimated_at": now - 70, "eta_at": now + 290,
+                        }
+                        turn_progress.save_state(self.state_path, state, now - 60)
+                        for path in (self.state_path, self.env_path):
+                            os.utime(path, (old, old))
+                        before = self.fields()
+
+                    result = self.event("UserPromptSubmit", prompt=f" \n\t{prompt}")
+                    self.assertEqual((result.returncode, result.stderr), (0, ""))
+                    output = json.loads(result.stdout)["hookSpecificOutput"]
+                    self.assertEqual(output["hookEventName"], "UserPromptSubmit")
+                    self.assertIn("--session sample-session", output["additionalContext"])
+                    self.assertFalse(stale.exists())
+                    after = read_json_test(self.state_path)
+                    if status in ("working", "waiting"):
+                        refreshed = after["updated_at"]
+                        self.assertGreaterEqual(refreshed, now)
+                        self.assertEqual(after, {**state, "updated_at": refreshed})
+                        self.assertEqual(self.fields(), {**before, "UPDATED_AT": str(refreshed)})
+                    else:
+                        self.assertEqual((after["state"], after["description"]), ("working", "background update"))
+                        self.assertGreaterEqual(after["started_at"], now)
+                        self.assertEqual((after["steps_done"], after["steps_total"]), (0, 0))
+                        self.assertIsNone(after["first_estimate_minutes"])
+                        self.assertIsNone(after["finished_at"])
+                        self.assertIs(after["background"], True)
+                        self.assertEqual(self.fields()["DESC"], "background update")
+
+    def test_notification_markup_inside_a_user_prompt_starts_a_new_turn(self):
+        atomic_write_text(self.state_path, '{"state": "working", "started_at": 1000}')
+        prompt = "Explain the <task-notification> markup"
+        result = self.event("UserPromptSubmit", prompt=prompt)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        state = read_json_test(self.state_path)
+        self.assertEqual(state["description"], prompt)
+        self.assertGreater(state["started_at"], 1000)
+
+    def test_prose_about_an_agent_message_without_the_tag_starts_a_new_turn(self):
+        atomic_write_text(self.state_path, json.dumps({
+            "state": "waiting", "started_at": 1000, "updated_at": int(time.time()),
+        }))
+        prompt = "Another Claude session sent a message about this test"
+        result = self.event("UserPromptSubmit", prompt=prompt)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        state = read_json_test(self.state_path)
+        self.assertEqual((state["state"], state["description"]), ("working", prompt))
+        self.assertGreater(state["started_at"], 1000)
+        self.assertNotIn("background", state)
+
+    def test_prompt_description_keeps_other_angle_bracket_text(self):
+        for prompt in (
+            "fix Promise<void> handling", "why does x<y and y>z fail", "why does <command-args> show up empty?",
+        ):
+            with self.subTest(prompt=prompt):
+                result = self.event("UserPromptSubmit", prompt=prompt)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                self.assertEqual(read_json_test(self.state_path)["description"], prompt)
+                self.assertEqual(self.fields()["DESC"], prompt)
+
+    def test_user_command_prompts_start_fresh_and_log_completion(self):
+        cases = (
+            (
+                "<command-name>/code-review</command-name> <command-message>code-review</command-message> "
+                "<command-args>medium</command-args>", "/code-review medium",
+            ),
+            ("<command-message>review this</command-message> review request", "review request"),
+            ("  <command-message>review this</command-message>", "prompt"),
+            ("<local-command-stdout>command output</local-command-stdout>", "command output"),
+            ("<bash-input>git status</bash-input>", "git status"),
+        )
+        for count, (prompt, description) in enumerate(cases, start=1):
+            with self.subTest(prompt=prompt):
+                atomic_write_text(self.state_path, json.dumps({
+                    "state": "done", "started_at": 1000, "finished_at": 1050, "background": True,
+                }))
+                result = self.event("UserPromptSubmit", prompt=prompt)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                state = read_json_test(self.state_path)
+                self.assertEqual((state["state"], state["description"]), ("working", description))
+                self.assertGreater(state["started_at"], 1000)
+                self.assertNotIn("background", state)
+                self.assertEqual(self.fields()["DESC"], description)
+
+                result = self.event("Stop")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+                self.assertEqual(len(rows), count)
+                self.assertEqual(rows[-1]["started_at"], state["started_at"])
+
+    def test_notification_preserves_live_rows_only_through_both_age_limits(self):
+        import turn_progress
+
+        now = 1_700_000_000
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(turn_progress, "now", return_value=now),
+            mock.patch.object(turn_progress, "read_payload", return_value={
+                "hook_event_name": "UserPromptSubmit", "session_id": "sample-session",
+                "prompt": "<task-notification> example",
+            }),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            for status in ("working", "waiting"):
+                for update_age, total_age, keep in (
+                    (43199, 86400, True), (43200, 86400, True), (43201, 86400, False), (None, 86400, False),
+                    (60, 172799, True), (60, 172800, True), (60, 172801, False),
+                ):
+                    with self.subTest(state=status, update_age=update_age, total_age=total_age):
+                        state = turn_progress.fresh_state("previous turn", now - total_age)
+                        state["state"] = status
+                        if update_age is not None:
+                            state["updated_at"] = now - update_age
+                        atomic_write_text(self.state_path, json.dumps(state))
+                        turn_progress.hook()
+                        if keep:
+                            self.assertEqual(read_json_test(self.state_path), {**state, "updated_at": now})
+                            self.assertEqual(self.fields()["UPDATED_AT"], str(now))
+                        else:
+                            state = read_json_test(self.state_path)
+                            self.assertEqual((state["state"], state["description"]), ("working", "background update"))
+                            self.assertEqual((state["started_at"], state["updated_at"]), (now, now))
+                            self.assertIs(state["background"], True)
+
+    def test_repeated_notifications_extend_the_lifetime_of_a_live_row(self):
+        import turn_progress
+
+        now = 1_700_000_000
+        state = {
+            "state": "waiting", "started_at": now - 86400, "updated_at": now - 11 * 3600,
+            "description": "previous turn", "steps_done": "legacy", "steps_total": 3,
+        }
+        atomic_write_text(self.state_path, json.dumps(state))
+        self.env_path.write_bytes(b"\xff")
+        expected = {**turn_progress.fresh_state("previous turn", state["started_at"]), **state, "steps_done": 0}
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(turn_progress, "now") as clock,
+            mock.patch.object(turn_progress, "read_payload", return_value={
+                "hook_event_name": "UserPromptSubmit", "session_id": "sample-session",
+                "prompt": "<task-notification> example",
+            }),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            for updated_at in (now, now + 2 * 3600):
+                clock.return_value = updated_at
+                turn_progress.hook()
+                self.assertEqual(read_json_test(self.state_path), {**expected, "updated_at": updated_at})
+                self.assertEqual(self.fields(), {
+                    "STATE": "waiting", "DESC": "previous turn", "STARTED_AT": str(state["started_at"]),
+                    "FINISHED_AT": "", "STEPS_DONE": "0", "STEPS_TOTAL": "3", "ETA_AT": "",
+                    "UPDATED_AT": str(updated_at),
+                })
+
+    def test_stop_skips_background_updates_and_logs_the_next_user_prompt(self):
+        atomic_write_text(self.state_path, '{"state": "done", "started_at": 1000, "finished_at": 1050}')
+        previous_row = {"session_id": "previous", "first_estimate_minutes": None}
+        atomic_write_text(self.log, json.dumps(previous_row) + "\n")
+        before = self.log.read_bytes()
+
+        result = self.event("UserPromptSubmit", prompt="<task-notification> example")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for restart in (False, True):
+            if restart:
+                self.set_progress("--waiting")
+                self.assertIs(read_json_test(self.state_path)["background"], True)
+                self.set_progress("--desc", "background work")
+            result = self.event("Stop")
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            state = read_json_test(self.state_path)
+            self.assertEqual(state["state"], "done")
+            self.assertIs(state["background"], True)
+            self.assertEqual(self.log.read_bytes(), before)
+
+        result = self.event("UserPromptSubmit", prompt="finish this")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("background", read_json_test(self.state_path))
+        result = self.event("Stop")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0], previous_row)
+        self.assertEqual(rows[1]["session_id"], "sample-session")
+
+    def test_stop_logs_background_work_after_steps_or_minutes(self):
+        for args, expected in (
+            (("--desc", "background work"), []),
+            (("--steps", "1/3"), [None]),
+            (("--minutes", "5"), [5]),
+        ):
+            with self.subTest(args=args):
+                self.log.unlink(missing_ok=True)
+                atomic_write_text(self.state_path, '{"state": "done", "started_at": 1000, "finished_at": 1050}')
+                result = self.event("UserPromptSubmit", prompt="<task-notification> example")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.set_progress(*args)
+
+                state = read_json_test(self.state_path)
+                result = self.event("Stop")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                if expected:
+                    self.assertNotIn("background", state)
+                    rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+                    self.assertEqual([row["first_estimate_minutes"] for row in rows], expected)
+                else:
+                    self.assertIs(state["background"], True)
+                    self.assertFalse(self.log.exists())
+
+    def test_stop_marks_done_and_logs_once(self):
+        self.event("UserPromptSubmit", prompt="finish this")
+        for _ in range(2):
+            result = self.event("Stop")
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        state = read_json_test(self.state_path)
+        self.assertEqual(state["state"], "done")
+        self.assertEqual(self.fields()["FINISHED_AT"], str(state["finished_at"]))
+        self.assertEqual([json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()], [{
+            "session_id": "sample-session", "started_at": state["started_at"],
+            "finished_at": state["finished_at"], "actual_minutes": (state["finished_at"] - state["started_at"]) / 60,
+            "first_estimate_minutes": None,
+        }])
+
+    def test_held_log_and_unrelated_session_locks_allow_state_writes(self):
+        with file_lock(self.log), file_lock(self.progress / "unrelated.json"):
+            result = self.event("UserPromptSubmit", prompt="keep tracking")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("--session sample-session", json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"])
+            self.assertEqual(read_json_test(self.state_path)["state"], "working")
+            self.assertEqual((self.fields()["STATE"], self.fields()["DESC"]), ("working", "keep tracking"))
+            self.set_progress("--steps", "1/2")
+
+            started = time.monotonic()
+            result = self.event("Stop", limit=4.5)
+            self.assertGreaterEqual(time.monotonic() - started, 1.8)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            state = read_json_test(self.state_path)
+            self.assertEqual(state["state"], "done")
+            self.assertEqual(self.fields()["STATE"], "done")
+            self.assertEqual(self.fields()["FINISHED_AT"], str(state["finished_at"]))
+            self.assertFalse(self.log.exists())
+
+    def test_log_keeps_last_200_rows_and_removes_legacy_descriptions(self):
+        self.event("UserPromptSubmit", prompt="finish this")
+        self.log.write_text("".join(
+            json.dumps({"session_id": f"old-{index}", "description": "old prompt"}) + "\n"
+            for index in range(205)
+        ), encoding="utf-8")
+        result = self.event("Stop")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["session_id"] for row in rows], [f"old-{index}" for index in range(6, 205)] + ["sample-session"])
+        self.assertTrue(all("description" not in row for row in rows))
+
+    def test_stop_leaves_waiting_state_alone(self):
+        self.set_progress("--waiting", "--desc", "background task")
+        before = self.state_path.read_bytes(), self.env_path.read_bytes()
+        result = self.event("Stop")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertEqual((self.state_path.read_bytes(), self.env_path.read_bytes()), before)
+        self.assertFalse(self.log.exists())
+
+    def test_stop_replaces_invalid_state_without_logging(self):
+        for raw in ('{"state":', '{"description": "old prompt"}'):
+            with self.subTest(raw=raw):
+                atomic_write_text(self.state_path, raw)
+                now = int(time.time())
+                result = self.event("Stop")
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                state = read_json_test(self.state_path)
+                self.assertGreaterEqual(state["started_at"], now)
+                self.assertEqual(state["finished_at"], state["started_at"])
+                self.assertEqual((state["state"], state["description"]), ("done", "prompt"))
+                fields = self.fields()
+                self.assertEqual((fields["STATE"], fields["DESC"], fields["ETA_AT"]), ("done", "prompt", ""))
+                self.assertEqual(fields["FINISHED_AT"], str(state["finished_at"]))
+                self.assertFalse(self.log.exists())
+
+    def test_stop_logs_progress_with_damaged_optional_fields(self):
+        import turn_progress
+
+        atomic_write_text(self.state_path, json.dumps({
+            "state": "working", "started_at": 1000, "finished_at": "x", "steps_done": {},
+            "steps_total": 2.5, "eta_at": "soon", "description": 5, "first_estimate_minutes": float("nan"),
+            "minutes": -1, "estimated_at": float("inf"), "updated_at": 1000.5,
+        }))
+        state = turn_progress.read_state(self.state_path)
+        self.assertEqual((state["state"], state["started_at"], state["description"]), ("working", 1000, ""))
+        self.assertEqual((state["steps_done"], state["steps_total"]), (0, 0))
+        for field in ("finished_at", "eta_at", "first_estimate_minutes"):
+            self.assertIsNone(state[field])
+        self.assertTrue({"minutes", "estimated_at", "updated_at"}.isdisjoint(state))
+
+        result = self.event("Stop")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        state = read_json_test(self.state_path)
+        self.assertEqual((state["state"], state["description"], state["steps_done"]), ("done", "", 0))
+        row, = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual((row["session_id"], row["started_at"], row["finished_at"]), (
+            "sample-session", 1000, state["finished_at"],
+        ))
+
+    def test_directory_at_state_path_fails_without_sleeping(self):
+        import turn_progress
+
+        self.state_path.mkdir(parents=True)
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(sys, "argv", ["turn_progress.py"]),
+            mock.patch.object(turn_progress, "read_payload", return_value={
+                "hook_event_name": "UserPromptSubmit", "session_id": "sample-session",
+                "prompt": "<task-notification> example",
+            }),
+            mock.patch.object(turn_progress, "save_state", wraps=turn_progress.save_state) as save,
+            mock.patch.object(turn_progress, "sleep") as sleep,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(turn_progress.main(), 0)
+        save.assert_called_once()
+        sleep.assert_not_called()
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+
+        result = self.cli("--session", "sample-session", "--steps", "1/2")
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertIn("Could not update progress", result.stderr)
+        self.assertTrue(self.state_path.is_dir())
+
+    def test_permanent_read_errors_are_content_damage_without_sleeping(self):
+        import turn_progress
+
+        for error in (IsADirectoryError("directory"), NotADirectoryError("invalid parent")):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(Path, "read_text", side_effect=error) as reader,
+                mock.patch.object(turn_progress, "sleep") as sleep,
+            ):
+                self.assertEqual(turn_progress.read_state(self.state_path), {})
+                reader.assert_called_once_with(encoding="utf-8")
+                sleep.assert_not_called()
+
+    def test_transient_read_errors_keep_existing_progress_files(self):
+        import turn_progress
+
+        history_path = self.progress / "job-times.json"
+        atomic_write_text(history_path, '{"build": [1800]}')
+        self.set_progress("--desc", "existing prompt", "--steps", "1/5", "--job", "build")
+        paths = (self.state_path, self.env_path, history_path)
+        before = tuple(path.read_bytes() for path in paths)
+        read_text = Path.read_text
+
+        permission_error = PermissionError("sharing violation\nfile busy")
+        io_error = OSError(errno.EIO, "read failed")
+        update_steps = ["set", "--session", "sample-session", "--steps", "2/5"]
+        finish_job = ["set", "--session", "sample-session", "--job-done", "build"]
+        cases = (
+            (self.state_path, update_steps, "Stop", permission_error),
+            (self.state_path, [], "Stop", permission_error),
+            (self.state_path, [], "UserPromptSubmit", permission_error),
+            (history_path, finish_job, "Stop", permission_error),
+            (self.state_path, update_steps, "Stop", io_error),
+            (self.state_path, finish_job, "Stop", io_error),
+            (self.state_path, [], "Stop", io_error),
+            (self.state_path, [], "UserPromptSubmit", io_error),
+            (history_path, update_steps, "Stop", io_error),
+            (history_path, finish_job, "Stop", io_error),
+        )
+        for blocked_path, args, event, error in cases:
+            with self.subTest(path=blocked_path.name, args=args, event=event, error=error):
+                def blocked_read(path, *read_args, **kwargs):
+                    if path == blocked_path:
+                        raise error
+                    return read_text(path, *read_args, **kwargs)
+
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with (
+                    mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+                    mock.patch.object(sys, "argv", ["turn_progress.py", *args]),
+                    mock.patch.object(turn_progress, "read_payload", return_value={
+                        "hook_event_name": event, "session_id": "sample-session",
+                        "prompt": "<task-notification> example",
+                    }),
+                    mock.patch.object(Path, "read_text", autospec=True, side_effect=blocked_read) as reader,
+                    mock.patch.object(turn_progress, "sleep") as sleep,
+                    contextlib.redirect_stdout(stdout),
+                    contextlib.redirect_stderr(stderr),
+                ):
+                    self.assertEqual(turn_progress.main(), 1 if args else 0)
+                self.assertEqual(reader.call_args_list.count(mock.call(blocked_path, encoding="utf-8")), 5)
+                self.assertAlmostEqual(sum(call.args[0] for call in sleep.call_args_list), 0.5)
+                self.assertEqual(stdout.getvalue(), "")
+                if args:
+                    message = " ".join(str(error).split())
+                    self.assertEqual(stderr.getvalue().splitlines(), [f"Could not update progress ({message})"])
+                else:
+                    self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(tuple(path.read_bytes() for path in paths), before)
+                self.assertFalse(self.log.exists())
+
+    def test_invalid_and_unhandled_payloads_are_silent(self):
+        for raw in ('{"session_id":', '[]', '{"hook_event_name":"UserPromptSubmit"}'):
+            with self.subTest(raw=raw):
+                result = self.run_hook("turn_progress.py", raw=raw)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        for event in ("Stop", "PreToolUse"):
+            result = self.event(event)
+            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse(self.progress.exists())
+
+    def test_cli_preserves_unset_fields_and_first_estimate(self):
+        self.set_progress("--desc", "first description", "--steps", "1/5", "--minutes", "20", "--waiting")
+        before = read_json_test(self.state_path)
+        self.set_progress("--steps", "2/5")
+        after = read_json_test(self.state_path)
+        self.assertEqual(after, {**before, "state": "working", "steps_done": 2, "updated_at": after["updated_at"]})
+        self.set_progress("--minutes", "5")
+        self.assertEqual(read_json_test(self.state_path)["first_estimate_minutes"], 20)
+
+    def test_cli_after_done_starts_fresh_with_the_previous_description(self):
+        self.set_progress("--desc", "previous description", "--steps", "2/3", "--minutes", "20", "--job", "previous build")
+        old = read_json_test(self.state_path)
+        old.update(state="done", started_at=old["started_at"] - 120, finished_at=old["started_at"] - 60)
+        atomic_write_text(self.state_path, json.dumps(old))
+
+        now = int(time.time())
+        self.set_progress("--waiting")
+        state = read_json_test(self.state_path)
+        self.assertGreaterEqual(state["started_at"], now)
+        self.assertEqual(state["description"], "previous description")
+        self.assertEqual(state["state"], "waiting")
+        self.assertIsNone(state["finished_at"])
+        self.assertIsNone(state["first_estimate_minutes"])
+        self.assertTrue({"minutes", "estimated_at", "job"}.isdisjoint(state))
+        self.assertEqual((self.fields()["STEPS_DONE"], self.fields()["STEPS_TOTAL"], self.fields()["ETA_AT"]), ("0", "0", ""))
+        self.set_progress("--desc", "current description", "--minutes", "5")
+        self.assertEqual(read_json_test(self.state_path)["first_estimate_minutes"], 5)
+        self.assertEqual(self.fields()["DESC"], "current description")
+
+    def test_cli_replaces_invalid_state_and_applies_arguments(self):
+        for raw in ('{"state":', '{"description": "old prompt"}'):
+            with self.subTest(raw=raw):
+                atomic_write_text(self.state_path, raw)
+                now = int(time.time())
+                self.set_progress("--steps", "1/3", "--minutes", "4")
+                state = read_json_test(self.state_path)
+                self.assertGreaterEqual(state["started_at"], now)
+                self.assertEqual(state["first_estimate_minutes"], 4)
+                fields = self.fields()
+                self.assertEqual((fields["STATE"], fields["DESC"]), ("working", "prompt"))
+                self.assertEqual((fields["STEPS_DONE"], fields["STEPS_TOTAL"]), ("1", "3"))
+                self.assertEqual(fields["ETA_AT"], str(int(state["estimated_at"]) + 240))
+
+    def test_cli_fills_missing_optional_fields_and_keeps_existing_progress(self):
+        legacy = {
+            "state": "working", "started_at": 1000, "description": "existing prompt",
+            "steps_done": "1", "steps_total": 5, "updated_at": "unknown",
+        }
+        atomic_write_text(self.state_path, json.dumps(legacy))
+        self.set_progress("--waiting")
+        state = read_json_test(self.state_path)
+        self.assertEqual((state["started_at"], state["description"]), (1000, "existing prompt"))
+        self.assertEqual((state["steps_done"], state["steps_total"]), (0, 5))
+        self.assertEqual(self.fields()["STEPS_DONE"], "0")
+        for field in ("first_estimate_minutes", "finished_at", "eta_at"):
+            self.assertIsNone(state[field])
+
+        atomic_write_text(self.state_path, json.dumps(legacy))
+        self.set_progress("--steps", "2/5")
+        state = read_json_test(self.state_path)
+        self.assertEqual((state["started_at"], state["description"]), (1000, "existing prompt"))
+        self.assertEqual((state["steps_done"], state["steps_total"]), (2, 5))
+        self.assertIsNone(state["first_estimate_minutes"])
+
+    def test_cli_reports_bad_arguments_in_one_line(self):
+        for args in (("--session", "sample-session", "--steps", "6/5"),
+                     ("--session", "sample-session", "--minutes", "-1"),
+                     ("--desc", "missing session")):
+            with self.subTest(args=args):
+                result = self.cli(*args)
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertEqual(len(result.stderr.splitlines()), 1, result.stderr)
+        self.assertFalse(self.progress.exists())
+
+    def test_cli_reports_unexpected_update_errors_in_one_line(self):
+        import turn_progress
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        message = "bad state" + "x" * 191
+        error = ValueError("bad\x00 state\n\r\t\x1b\u2028" + "x" * 191 + "discarded tail")
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(sys, "argv", ["turn_progress.py", "set", "--session", "sample-session"]),
+            mock.patch.object(turn_progress, "read_state", side_effect=error),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(turn_progress.main(), 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue().splitlines(), [f"turn_progress.py set: could not update progress (ValueError: {message})"])
+
+    def test_env_description_collapses_whitespace_and_preserves_literal_punctuation(self):
+        self.set_progress("--desc", "don't\x1frun \"npm test\"")
+        self.assertEqual(self.fields()["DESC"], "don't run \"npm test\"")
+        self.set_progress("--desc", "one\\ two$ \x60three\x60\nf\u200dour \x1bfive")
+        self.assertEqual(self.fields()["DESC"], "one two$ \x60three\x60 four five")
+
+    def test_calibration_needs_five_estimates_and_clamps_the_ratio(self):
+        self.progress.mkdir(parents=True)
+        for count, ratio, expected in ((5, 2, 1200), (4, 2, 600), (5, 10, 1800), (5, 0.1, 300)):
+            with self.subTest(count=count, ratio=ratio):
+                row = {"first_estimate_minutes": 10, "actual_minutes": 10 * ratio}
+                self.log.write_text((json.dumps(row) + "\n") * count, encoding="utf-8")
+                now = int(time.time())
+                self.set_progress("--minutes", "10")
+                self.assertAlmostEqual(int(self.fields()["ETA_AT"]), now + expected, delta=3)
+
+    def test_running_job_median_wins_and_completion_keeps_last_ten(self):
+        self.progress.mkdir(parents=True)
+        path = self.progress / "job-times.json"
+        durations = [1200, 1800, 2400] + [1800] * 7
+        path.write_text(json.dumps({"build": durations}), encoding="utf-8")
+        now = int(time.time())
+        self.set_progress("--job", "build", "--waiting")
+        self.assertAlmostEqual(int(self.fields()["ETA_AT"]), now + 1800, delta=3)
+        self.set_progress("--job-done", "build")
+        updated = read_json_test(path)["build"]
+        self.assertEqual(updated[:-1], durations[1:])
+        self.assertGreaterEqual(updated[-1], 0)
+        self.assertEqual(self.fields()["ETA_AT"], "")
+
+    def test_job_completion_preserves_other_jobs_raw_history(self):
+        history_path = self.progress / "job-times.json"
+        atomic_write_text(history_path, '{"build": [10, 20], "lint": "oops", "docs": [5, "x"]}')
+        self.set_progress("--job", "build")
+        self.set_progress("--job-done", "build")
+        history = read_json_test(history_path)
+        duration, = history["build"][2:]
+        self.assertIn(type(duration), (int, float))
+        self.assertGreaterEqual(duration, 0)
+        self.assertEqual(history, {"build": [10, 20, duration], "lint": "oops", "docs": [5, "x"]})
+
+    def test_set_discards_malformed_running_job(self):
+        atomic_write_text(self.state_path, json.dumps({
+            "state": "working", "started_at": 1000, "job": {"name": "build"},
+        }))
+        self.set_progress("--steps", "1/2")
+        self.assertNotIn("job", read_json_test(self.state_path))
+        self.set_progress("--job-done", "build")
+        self.assertFalse((self.progress / "job-times.json").exists())
+
+    def test_model_and_job_eta_precedence(self):
+        atomic_write_text(self.progress / "job-times.json", json.dumps({"build": [1800], "lint": [60]}))
+        for estimated_at, job_name, expected in (
+            (None, "build", 2900),
+            (1000, "build", 2900),
+            (1000, "lint", 1600),
+            (1100, "build", 1700),
+            (1200, "build", 1800),
+        ):
+            with self.subTest(estimated_at=estimated_at, job_name=job_name):
+                state = {"state": "working", "started_at": 900, "job": {"name": job_name, "started_at": 1100}}
+                if estimated_at is not None:
+                    state.update(minutes=10, estimated_at=estimated_at)
+                atomic_write_text(self.state_path, json.dumps(state))
+                self.set_progress("--steps", "1/3")
+                self.assertEqual(self.fields()["ETA_AT"], str(expected))
+
+    def test_job_history_recovers_from_invalid_content(self):
+        history_path = self.progress / "job-times.json"
+        for raw, previous, median_seconds, other_jobs in (
+            ('{"build":', [], None, {}),
+            ('[120, 240]', [], None, {}),
+            ('{"build": [120, "invalid", 240], "other": "invalid"}', [120, 240], 180, {"other": "invalid"}),
+        ):
+            with self.subTest(raw=raw):
+                atomic_write_text(history_path, raw)
+                self.set_progress("--job", "build")
+                state = read_json_test(self.state_path)
+                eta = "" if median_seconds is None else str(int(state["job"]["started_at"]) + median_seconds)
+                self.assertEqual(self.fields()["ETA_AT"], eta)
+                self.assertEqual(history_path.read_text(encoding="utf-8"), raw)
+
+                self.set_progress("--job-done", "build")
+                history = read_json_test(history_path)
+                updated = history.pop("build")
+                self.assertEqual(history, other_jobs)
+                self.assertEqual(updated[:-1], previous)
+                self.assertGreaterEqual(updated[-1], 0)
+                self.assertEqual(self.fields()["ETA_AT"], "")
+
+    def test_prompt_submit_prunes_only_stale_session_files(self):
+        self.progress.mkdir(parents=True)
+        old = time.time() - 8 * 86400
+        for filename in ("stale.json", "stale.env", "recent.json", "job-times.json", "log.jsonl"):
+            path = self.progress / filename
+            path.touch()
+            if filename != "recent.json":
+                os.utime(path, (old, old))
+        result = self.event("UserPromptSubmit", prompt="  ")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.fields()["DESC"], "prompt")
+        self.assertFalse((self.progress / "stale.json").exists())
+        self.assertFalse((self.progress / "stale.env").exists())
+        for filename in ("recent.json", "job-times.json", "log.jsonl"):
+            self.assertTrue((self.progress / filename).exists())
+
+
+@unittest.skipUnless(
+    shutil.which("bash") and not any(part.lower() in ("system32", "windowsapps") for part in Path(shutil.which("bash")).parts),
+    "status line requires a native Bash on PATH, not a WSL launcher",
+)
+class ProgressStatusLineTests(unittest.TestCase):
+    payload = {
+        "session_id": "progress-test", "current_dir": "/demo/project", "model": {"display_name": "Claude"},
+        "context_window": {"used_percentage": 40, "total_input_tokens": 1200, "total_output_tokens": 300},
+        "cost": {"total_cost_usd": 0.25},
+    }
+    first_row = (
+        "\x1b[1;38;5;75mproject\x1b[0m  \x1b[38;5;244mClaude\x1b[0m  "
+        "\x1b[38;5;114m████\x1b[38;5;240m░░░░░░\x1b[38;5;114m 40%\x1b[0m  "
+        "\x1b[38;5;108m$0.25\x1b[0m  \x1b[38;5;146m↑1.2K ↓0.3K\x1b[0m"
+    )
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.progress = self.home / ".claude" / "local" / "progress"
+        self.now = int(time.time())
+
+    def run_statusline(self, **state):
+        if state:
+            fields = {
+                "STATE": "working", "DESC": "takeoff rename, source files", "STARTED_AT": self.now - 510,
+                "FINISHED_AT": "", "STEPS_DONE": 3, "STEPS_TOTAL": 5, "ETA_AT": "", "UPDATED_AT": self.now,
+                **state,
+            }
+            atomic_write_text(self.progress / "progress-test.env", "".join(f"{key}={value}\n" for key, value in fields.items()))
+        env = {**os.environ, "HOME": self.home.as_posix(), "CLAUDE_HOOKS_HOME": self.home.as_posix()}
+        env.pop("STATUSLINE_DEBUG", None)
+        result = subprocess.run(
+            [shutil.which("bash"), (REPO / "claude" / "statusline-command.sh").as_posix()],
+            cwd=self.home, env=env, input=json.dumps(self.payload).encode("utf-8"),
+            capture_output=True, check=False, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        return result.stdout
+
+    def visible_rows(self, **state):
+        output = self.run_statusline(**state).decode("utf-8")
+        first, second = output.split("\n")
+        self.assertEqual(first, self.first_row)
+        return re.sub(r"\x1b\[[0-9;]*m", "", second)
+
+    def test_without_progress_first_row_is_byte_identical(self):
+        self.assertEqual(self.run_statusline(), self.first_row.encode("utf-8"))
+
+    def test_working_estimate_shows_steps_bar_and_minutes(self):
+        second = self.visible_rows(ETA_AT=self.now + 330)
+        self.assertRegex(second, r"^takeoff rename, source files · step 3/5 · ~[0-9]+% █{6}░{4} · ~6m$")
+
+    def test_overdue_estimate_shows_due_now_then_whole_minutes_over(self):
+        second = self.visible_rows(ETA_AT=self.now - 25)
+        self.assertIn("~95% █████████░ · due now", second)
+        second = self.visible_rows(ETA_AT=self.now - 70)
+        self.assertIn("~95% █████████░ · over by 1m", second)
+
+    def test_stale_progress_dims_then_expires(self):
+        for state, age, eta, minutes in (
+            ("working", 2450, self.now - 1850, 40),
+            ("waiting", 3950, "", 65),
+        ):
+            with self.subTest(state=state):
+                output = self.run_statusline(STATE=state, UPDATED_AT=self.now - age, ETA_AT=eta).decode("utf-8")
+                self.assertEqual(output, f"{self.first_row}\n\x1b[38;5;240mtakeoff rename, source files · no update for {minutes}m\x1b[0m")
+        output = self.run_statusline(STATE="waiting", UPDATED_AT=self.now - 43230, ETA_AT=self.now + 60)
+        self.assertEqual(output, self.first_row.encode("utf-8"))
+
+    def test_done_row_expires_and_reports_measured_duration(self):
+        self.assertEqual(
+            self.visible_rows(STATE="done", STARTED_AT=self.now - 850, FINISHED_AT=self.now - 10),
+            "takeoff rename, source files · done in 14m",
+        )
+        self.assertEqual(self.run_statusline(STATE="done", FINISHED_AT=self.now - 610), self.first_row.encode("utf-8"))
+
+    def test_description_is_printed_literally(self):
+        second = self.visible_rows(DESC="$(touch pwned)", STEPS_DONE=0, STEPS_TOTAL=0)
+        self.assertEqual(second, "$(touch pwned) · 8m elapsed")
+        self.assertFalse((self.home / "pwned").exists())
+
+    def test_waiting_without_eta_and_invalid_timestamps(self):
+        second = self.visible_rows(STATE="waiting")
+        self.assertEqual(second, "takeoff rename, source files · step 3/5 · 8m elapsed · waiting on background work")
+        for key in ("STARTED_AT", "FINISHED_AT", "ETA_AT", "UPDATED_AT"):
+            with self.subTest(key=key):
+                self.assertEqual(self.run_statusline(**{key: "invalid"}), self.first_row.encode("utf-8"))
+
+
 class PermissionDeniedLogTests(HookCase):
     def test_denial_is_logged_and_truncated(self):
         payload = {
@@ -3365,6 +4139,8 @@ class InstallerTests(unittest.TestCase):
                         condition = marker.removeprefix("<!-- harness:if ").removesuffix(" -->")
                         if condition == "codex_first":
                             keep = machine[condition]
+                        elif condition == "progress_line":
+                            keep = machine.get(condition, True)
                         elif condition.startswith("skill:"):
                             keep = (repo / "claude" / "skills" / condition.split(":", 1)[1]).is_dir()
                         else:
@@ -3385,7 +4161,9 @@ class InstallerTests(unittest.TestCase):
             self.assertNotIn("<!-- harness:", rendered)
             self.assertLessEqual(len(rendered.splitlines()), 80)
             self.assertNotIn(b"\r", source.read_bytes())
-            alternative = module.render_conditional_markdown(raw, {"codex_first": False}, REPO)
+            alternative_machine = {"codex_first": False, "progress_line": False}
+            alternative = module.render_conditional_markdown(raw, alternative_machine, REPO)
+            self.assertEqual(alternative, expected_markdown(REPO, alternative_machine))
             self.assertLessEqual(len(alternative.splitlines()), 80)
             self.assertIn("Delegating to a Sonnet agent", alternative)
             self.assertNotIn("codex exec", alternative)
@@ -3403,7 +4181,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_conditional_markdown_boolean_defaults_and_negation(self):
         with self.gh_credentials_fixture() as (module, installer, home):
-            defaults = {"codex_first": True, "harvest": True, "design": True, "plan_tools": True, "publish": False, "statusline": True, "client": False}
+            defaults = {"codex_first": True, "harvest": True, "design": True, "plan_tools": True, "publish": False, "statusline": True, "progress_line": True, "client": False}
             for key, default in defaults.items():
                 text = f"<!-- harness:if {key} -->\nfixtureskill\n<!-- harness:else -->\nfixturesecond\n<!-- harness:end -->\n"
                 negated = text.replace(f"if {key}", f"if !{key}")
@@ -3732,6 +4510,40 @@ class InstallerTests(unittest.TestCase):
                 shutil.copytree(source, copied / directory, ignore=ignore_local)
         shutil.copy2(REPO / "install-manifest.json", copied / "install-manifest.json")
         shutil.copy2(REPO / "install.py", copied / "install.py")
+        if TEST_MACHINE == "fixture" and BUNDLE_BUILD_TESTS:
+            machine = {
+                "name": TEST_MACHINE,
+                "client": True,
+                "owns": [],
+                "os": "windows",
+                "codex_model": "gpt-6.2-sol",
+                "statusline": True,
+                "health": None,
+                "settings": {
+                    "permissions_allow": ["Bash(fixture-inspect *)", "PowerShell(fixture-inspect *)"],
+                    "permissions_deny": ["Read(//**/fixture-private.json)"],
+                    "permissions_ask": ["Bash(fixture-update *)", "PowerShell(fixture-update *)"],
+                    "env": {"CLAUDE_CODE_SUBAGENT_MODEL": "sonnet"},
+                    "cleanupPeriodDays": 90,
+                    "autoMode_environment": None,
+                    "autoMode_allow": [],
+                },
+                "remove_allow_rules": [],
+                "project_settings_moves": [],
+                "delete": [
+                    ".claude/hooks/dbg.ps1",
+                    ".claude/hooks/codex-first-guard.ps1",
+                    ".claude/hooks/secret-guard.ps1",
+                    ".claude/hooks/codex-first-guard.sh",
+                    ".claude/hooks/load-context.sh",
+                    ".claude/skills/checkpoint",
+                    ".claude/skills/audit",
+                    ".claude/skills/unslop",
+                ],
+                "_note": "Synthetic profile for installer tests.",
+            }
+            (copied / "machines" / f"{TEST_MACHINE}.json").write_text(json.dumps(machine), encoding="utf-8")
+            (copied / "machines" / f"{TEST_MACHINE}.md").write_text("# Fixture machine\n", encoding="utf-8", newline="\n")
         for machine_path in (copied / "machines").glob("*.json"):
             machine = read_json_test(machine_path)
             machine["owns"] = []
@@ -4588,7 +5400,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stderr)
         settings = read_json_test(settings_path)
         self.assertEqual(settings["foo"], "preserved")
-        self.assertEqual(settings["hooks"]["Stop"], seeded["hooks"]["Stop"])
+        self.assertEqual(settings["hooks"]["Stop"][:-1], seeded["hooks"]["Stop"])
+        self.assertIn("turn_progress.py", settings["hooks"]["Stop"][-1]["hooks"][0]["command"])
         self.assertIn("Custom(rule)", settings["permissions"]["allow"])
         self.assertEqual(settings["permissions"]["allow"].count("Bash(codex *)"), 1)
         self.assertEqual(settings["autoMode"]["soft_deny"], ["custom line"])
@@ -4610,8 +5423,8 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(list((home / ".claude" / "local").glob("backup-*"))), 1)
 
     def test_statusline_default_install_and_replacement(self):
-        harness = {"type": "command", "command": "bash ~/.claude/statusline-command.sh", "padding": 0}
-        custom = {"command": "custom-status", "padding": 4}
+        harness = {"type": "command", "command": "bash ~/.claude/statusline-command.sh", "padding": 0, "refreshInterval": 10}
+        custom = {"command": "custom-status", "padding": 4, "refreshInterval": 13}
         for index, (flag, seeded) in enumerate(((None, None), (True, custom), (True, {**harness, "padding": 4}))):
             with self.subTest(flag=flag, seeded=seeded):
                 home = self.new_home(f"statusline-default-{index}-home")
@@ -4633,6 +5446,59 @@ class InstallerTests(unittest.TestCase):
                 if seeded == custom:
                     self.assertIn(f"ACTION  {settings_path}  (statusLine kept (existing custom status line))", result.stdout)
 
+    def test_progress_line_hooks_install_once_and_disable(self):
+        home = self.new_home("progress-line-home")
+        copied = self.copy_repo_without_local_machine_files("progress-line-repo")
+        settings_path = home / ".claude" / "settings.json"
+        rendered = settings_path.with_name("CLAUDE.md")
+        settings_path.parent.mkdir()
+        unrelated = {"hooks": [{"type": "command", "command": "custom-event"}]}
+        stale = {"hooks": [{"type": "command", "command": "python old/turn_progress.py"}]}
+        events = ("UserPromptSubmit", "Stop")
+        settings_path.write_text(json.dumps({"hooks": {event: [stale, unrelated, stale] for event in events}}), encoding="utf-8")
+        for _ in range(2):
+            result = self.run_install(home, copied)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            settings = read_json_test(settings_path)
+            self.assertEqual(settings["statusLine"]["refreshInterval"], 10)
+            self.assertIn("\n- Progress row:", rendered.read_text(encoding="utf-8"))
+            for event in events:
+                entries = settings["hooks"][event]
+                self.assertEqual(len(entries), 2)
+                self.assertEqual(entries[0], unrelated)
+                self.assertIn("/.claude/hooks/turn_progress.py", entries[1]["hooks"][0]["command"])
+        self.assertTrue((home / ".claude" / "hooks" / "turn_progress.py").is_file())
+
+        local_path = home / ".claude" / "local" / "machine.local.json"
+        local_path.write_text(json.dumps({"progress_line": False}), encoding="utf-8")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        settings = read_json_test(settings_path)
+        self.assertNotIn("refreshInterval", settings["statusLine"])
+        self.assertNotIn("\n- Progress row:", rendered.read_text(encoding="utf-8"))
+        for event in events:
+            self.assertEqual(settings["hooks"][event], [unrelated])
+
+        settings["statusLine"]["refreshInterval"] = 17
+        settings_path.write_text(json.dumps(settings), encoding="utf-8")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual(read_json_test(settings_path)["statusLine"]["refreshInterval"], 17)
+
+    def test_progress_line_preserves_hand_set_refresh_interval_across_installs(self):
+        home = self.new_home("progress-refresh-home")
+        copied = self.copy_repo_without_local_machine_files("progress-refresh-repo")
+        settings_path = home / ".claude" / "settings.json"
+        local_path = settings_path.parent / "local" / "machine.local.json"
+        atomic_write_text(local_path, json.dumps({"progress_line": True}))
+        statusline = {"type": "command", "command": "bash ~/.claude/statusline-command.sh", "padding": 0, "refreshInterval": 60}
+        atomic_write_text(settings_path, json.dumps({"statusLine": statusline}))
+
+        for _ in range(2):
+            result = self.run_install(home, copied)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            self.assertEqual(read_json_test(settings_path)["statusLine"], statusline)
+
     def test_statusline_disable_removes_script_and_harness_setting(self):
         home = self.new_home("statusline-flip-home")
         copied = self.copy_repo_without_local_machine_files("statusline-flip-repo")
@@ -4645,7 +5511,10 @@ class InstallerTests(unittest.TestCase):
         result = self.run_install(home, copied)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertFalse(destination.exists())
-        self.assertNotIn("statusLine", read_json_test(home / ".claude" / "settings.json"))
+        settings = read_json_test(home / ".claude" / "settings.json")
+        self.assertNotIn("statusLine", settings)
+        for event in ("UserPromptSubmit", "Stop"):
+            self.assertFalse(settings["hooks"].get(event))
         self.assertIn(f"ACTION  {destination}  (removed (statusline false))", result.stdout)
 
     def test_statusline_disable_preserves_foreign_setting(self):
@@ -5923,7 +6792,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(sorted(home.rglob("*")), before)
 
     def test_install_non_boolean_flags_refuse_before_writes_with_source(self):
-        for key in ("codex_first", "publish"):
+        for key in ("codex_first", "publish", "progress_line"):
             for location in ("tracked", "folder", "home"):
                 for index, value in enumerate(("false", 0, None)):
                     with self.subTest(key=key, location=location, value=value):
@@ -6455,6 +7324,7 @@ class InstallerTests(unittest.TestCase):
                 for name in (
                     "tools/agy_llm.py", "tools/pr_review_runner.py", "tools/pr_review_score.py",
                     "tools/pr_review_test.py", "tools/clip_image.ps1", "tools/pr_review_prompts/review.txt",
+                    "tools/codex_sandbox_acl.ps1",
                     "tools/check_writing.py", "claude/skills/humanizer/SKILL.md",
                 ):
                     self.assertIn(name, names)
@@ -7819,7 +8689,7 @@ class InstallerTests(unittest.TestCase):
         for output in (self.base / "manifest-publish.zip", self.base / "manifest-publish-directory"):
             result = self.run_bundle(copied, output)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertIn("(90 files)", result.stdout)
+            self.assertIn("(92 files)", result.stdout)
             if output.suffix == ".zip":
                 with zipfile.ZipFile(output) as archive:
                     self.assertNotIn("MANIFEST.txt", archive.namelist())
@@ -8703,13 +9573,21 @@ class InstallerTests(unittest.TestCase):
 
     @unittest.skipUnless(BUNDLE_BUILD_TESTS, "historical deletions require the source repository")
     def test_tracked_machine_retains_historical_skill_deletion(self):
-        spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
-        installer = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(installer)
-        self.assertTrue(any(
-            ".claude/skills/unslop" in read_json_test(REPO / "machines" / f"{name}.json").get("delete", [])
-            for name in installer.tracked_machine_names(REPO)
-        ))
+        result = subprocess.run(["git", "ls-files", "machines/*.json"], cwd=REPO, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profiles = [read_json_test(REPO / relative) for relative in result.stdout.splitlines()]
+        self.assertTrue(any(".claude/skills/unslop" in profile.get("delete", []) for profile in profiles))
+
+    @unittest.skipUnless(BUNDLE_BUILD_TESTS, "historical deletions require the source repository")
+    def test_tracked_machines_retire_ship_skill(self):
+        result = subprocess.run(["git", "ls-files", "machines/*.json"], cwd=REPO, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        profiles = result.stdout.splitlines()
+        self.assertTrue(profiles)
+        for relative in profiles:
+            with self.subTest(profile=relative):
+                profile = read_json_test(REPO / relative)
+                self.assertIn(".claude/skills/ship", profile.get("delete", []))
 
     def test_empty_merged_delete_list_preserves_own_skills(self):
         home = self.new_home("empty-delete-home")
@@ -8742,10 +9620,26 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(planted.exists())
 
+    def test_install_retires_ship_skill_and_installs_takeoff(self):
+        home = self.new_home("ship-retirement-home")
+        copied = self.copy_repo_without_local_machine_files("ship-retirement-repo")
+        machine_path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(machine_path)
+        machine["delete"] = [".claude/skills/ship"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+        skills = home / ".claude" / "skills"
+        retired = skills / "ship"
+        retired.mkdir(parents=True)
+        (retired / "SKILL.md").write_bytes(b"old skill\n")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse(retired.exists())
+        self.assertTrue((skills / "takeoff" / "SKILL.md").is_file())
+
     def test_read_only_skill_file_is_replaced(self):
         home = self.new_home("read-only-skill-home")
         copied = self.copy_repo_without_local_machine_files("read-only-skill-repo")
-        skill = home / ".claude" / "skills" / "ship"
+        skill = home / ".claude" / "skills" / "takeoff"
         stale = skill / ".git" / "objects" / "pack" / "stale.idx"
         stale.parent.mkdir(parents=True)
         stale.write_text("stale\n", encoding="utf-8")
@@ -8925,7 +9819,7 @@ class ProxyInstallerTests(unittest.TestCase):
         self.assertEqual(self.run_proxy_install()[0], 0)
         self.assertTrue((self.home / ".claude/local/bin/claude").is_file())
         self.assertEqual(native.read_bytes(), b"native binary placeholder")
-        self.assertIn('model = "gpt-6.1-sol"', (self.home / ".codex-proxy/config.toml").read_text())
+        self.assertIn('model = "gpt-6.2-sol"', (self.home / ".codex-proxy/config.toml").read_text())
 
     def test_preserve_settings_and_replace_environment(self):
         path = self.home / ".claude-proxy/settings.json"

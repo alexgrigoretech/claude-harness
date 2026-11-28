@@ -1,9 +1,9 @@
 ---
-name: ship
-description: Release ritual in a fixed order, gate then review then push then deploy. Use when the user says "ship", "commit push deploy", "push to prod", "push it", "commit and push", or asks to commit and release the current work.
+name: takeoff
+description: Release ritual in a fixed order, gate then review then push then deploy. Use when the user says "takeoff", "ship", "commit push deploy", "push to prod", "push it", "commit and push", or asks to commit and release the current work.
 ---
 
-# Ship
+# Takeoff
 
 Run the release ritual for the current project. No questions unless a gate fails. Nothing is pushed unreviewed and nothing is deployed on a failed gate.
 
@@ -21,6 +21,6 @@ Run the release ritual for the current project. No questions unless a gate fails
 A state on this list looks finished and is not. Report it as the state it is, never as done; the status skill reads this list too.
 
 - The gate ran on a tree other than the one committed, because a fix landed after the gate.
-- The branch is pushed and the PR is open, but its checks are pending or failed. Ship does not wait for them: report "pushed, checks pending" (or failed, with the failing names), and the merge skill's step 4 waits.
+- The branch is pushed and the PR is open, but its checks are pending or failed. Takeoff does not wait for them: report "pushed, checks pending" (or failed, with the failing names), and the merge skill's step 4 waits.
 - The PR exists and its brief PDF does not.
 - The deploy command returned, but the post-deploy checklist or smoke check did not run.

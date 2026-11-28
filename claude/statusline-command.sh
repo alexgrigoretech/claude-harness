@@ -7,7 +7,7 @@
 
 input=$(cat)
 
-for field in cwd model used_pct cost total_in total_out fh_pct fh_reset wk_pct wk_reset; do
+for field in cwd model used_pct cost total_in total_out fh_pct fh_reset wk_pct wk_reset session_id; do
   IFS= read -r "$field"
 done <<< "$(awk '
   function field(text, key, value) {
@@ -43,6 +43,9 @@ done <<< "$(awk '
     print field(five_hour, "resets_at")
     print field(seven_day, "used_percentage")
     print field(seven_day, "resets_at")
+    if (match(input, /"session_id"[[:space:]]*:[[:space:]]*"[A-Za-z0-9_-]+"[[:space:]]*[,}]/))
+      print field(substr(input, RSTART, RLENGTH - 1), "session_id")
+    else print ""
   }
 ' <<< "$input")"
 
@@ -283,3 +286,88 @@ line="${DIR_C}${dir_display}${RESET}  ${MODEL_C}${model}${RESET}  ${ctx_str}  ${
 [ -n "$weather_str" ] && line="${line}  ${WEATHER_C}${weather_str}${RESET}"
 
 printf "%b" "$line"
+
+show_progress() {
+  [[ "$session_id" =~ ^[A-Za-z0-9_-]+$ ]] || return 0
+  local progress_file="${CLAUDE_HOOKS_HOME:-$HOME}/.claude/local/progress/${session_id}.env"
+  [[ -f "$progress_file" && -r "$progress_file" ]] || return 0
+
+  local progress_entry progress_state= progress_desc= progress_started= progress_finished=
+  local progress_done= progress_total= progress_eta= progress_updated=
+  while IFS= read -r progress_entry || [[ -n "$progress_entry" ]]; do
+    case "$progress_entry" in
+      STATE=*)       progress_state=${progress_entry#*=} ;;
+      DESC=*)        progress_desc=${progress_entry#*=} ;;
+      STARTED_AT=*)  progress_started=${progress_entry#*=} ;;
+      FINISHED_AT=*) progress_finished=${progress_entry#*=} ;;
+      STEPS_DONE=*)  progress_done=${progress_entry#*=} ;;
+      STEPS_TOTAL=*) progress_total=${progress_entry#*=} ;;
+      ETA_AT=*)      progress_eta=${progress_entry#*=} ;;
+      UPDATED_AT=*)  progress_updated=${progress_entry#*=} ;;
+    esac
+  done 2>/dev/null < "$progress_file" || return 0
+
+  local progress_epoch='^[0-9]{1,18}$' progress_value
+  [[ "$progress_started" =~ $progress_epoch ]] || return 0
+  for progress_value in "$progress_finished" "$progress_eta" "$progress_updated"; do
+    [[ -z "$progress_value" || "$progress_value" =~ $progress_epoch ]] || return 0
+  done
+
+  local progress_now progress_age progress_elapsed progress_left=0 progress_pct progress_minutes
+  local progress_sep=" ${DIM_C}·${RESET} " progress_tail= progress_bar= progress_cell
+  progress_now=$(date +%s)
+  [[ "$progress_now" =~ $progress_epoch ]] || return 0
+  case "$progress_state" in
+    done)
+      [[ -n "$progress_finished" ]] || return 0
+      (( progress_now - 10#$progress_finished < 600 )) || return 0
+      progress_elapsed=$(( 10#$progress_finished - 10#$progress_started ))
+      (( progress_elapsed < 0 )) && progress_elapsed=0
+      printf '\n%b%s · done in %dm%b' "$DIM_C" "$progress_desc" "$(( progress_elapsed / 60 ))" "$RESET"
+      ;;
+    working|waiting)
+      [[ -n "$progress_updated" ]] || return 0
+      progress_age=$(( progress_now - 10#$progress_updated ))
+      (( progress_age > 43200 )) && return 0
+      if [[ -n "$progress_eta" ]]; then
+        progress_left=$(( 10#$progress_eta - progress_now ))
+      fi
+      if (( progress_left < -1800 )) || { [[ -z "$progress_eta" ]] && (( progress_age > 3600 )); }; then
+        printf '\n%b%s · no update for %dm%b' "$DIM_C" "$progress_desc" "$(( progress_age > 0 ? progress_age / 60 : 0 ))" "$RESET"
+        return 0
+      fi
+      progress_elapsed=$(( progress_now - 10#$progress_started ))
+      (( progress_elapsed < 0 )) && progress_elapsed=0
+      if [[ "$progress_total" =~ ^[0-9]*[1-9][0-9]*$ && "$progress_done" =~ ^[0-9]+$ ]]; then
+        progress_tail="${progress_sep}step ${progress_done}/${progress_total}"
+      fi
+      if [[ -n "$progress_eta" ]]; then
+        if (( progress_left > 0 )); then
+          progress_pct=$(( progress_elapsed * 100 / (progress_elapsed + progress_left) ))
+          (( progress_pct > 95 )) && progress_pct=95
+          progress_minutes="~$(( (progress_left + 59) / 60 ))m"
+        else
+          progress_pct=95
+          if (( progress_left > -60 )); then
+            progress_minutes="due now"
+          else
+            progress_minutes="over by $(( -progress_left / 60 ))m"
+          fi
+        fi
+        for ((progress_cell=0; progress_cell<10; progress_cell++)); do
+          if (( progress_cell < progress_pct / 10 )); then progress_bar+="█"
+          else progress_bar+="░"; fi
+        done
+        progress_tail+="${progress_sep}~${progress_pct}% ${TOKEN_C}${progress_bar}${RESET}${progress_sep}${progress_minutes}"
+      else
+        progress_tail+="${progress_sep}$(( progress_elapsed / 60 ))m elapsed"
+      fi
+      if [[ "$progress_state" == waiting ]]; then
+        progress_tail+="${progress_sep}waiting on background work"
+      fi
+      printf '\n%b%s%b' "$MODEL_C" "$progress_desc" "${RESET}${progress_tail}"
+      ;;
+  esac
+}
+
+show_progress

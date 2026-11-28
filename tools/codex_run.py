@@ -92,6 +92,71 @@ def prepare(args):
     return prompt, out, log
 
 
+def git_root(path):
+    path = Path(path).resolve()
+    for root in (path, *path.parents):
+        if (root / ".git").exists():
+            return root
+    return None
+
+
+def sandbox_message(line):
+    match = re.fullmatch(r"scanned=[0-9]+ repaired=([0-9]+) failed=([0-9]+) granted=([01])( truncated=1)?", line)
+    if not match:
+        return None
+    repaired, failed, granted = map(int, match.groups()[:3])
+    truncated = match.group(4) is not None
+    if not (repaired or failed or granted or truncated):
+        return ""
+    message = f"codex_run: sandbox access: repaired {repaired}, failed {failed}"
+    if granted:
+        message += ", root grant added"
+    if failed:
+        message += "; run an elevated owner reset for the failed items"
+    if truncated:
+        message += "; scan stopped at the item limit"
+    return message
+
+
+def sandbox_preflight(repo):
+    if sys.platform != "win32":
+        return
+    try:
+        machine = load_machine(hooks_home()) or {}
+        if machine.get("codex_sandbox_repair") is False:
+            return
+        root = git_root(repo)
+        if root is None:
+            return
+        result = subprocess.run([
+            "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            str(Path(__file__).resolve().with_name("codex_sandbox_acl.ps1")), "-Root", str(root),
+        ], capture_output=True, text=True, timeout=120)
+        if result.returncode != 0:
+            reason = f"powershell exit {result.returncode}"
+            detail = next((line.strip() for line in result.stderr.splitlines() if line.strip()), "")
+            if detail:
+                reason += f": {detail[:120]}"
+        else:
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            line = lines[-1] if lines else ""
+            message = sandbox_message(line)
+            if message is not None:
+                if message:
+                    print(message, file=sys.stderr)
+                return
+            reason = "root-not-owned" if line == "skipped=root-not-owned" else "unexpected output"
+    except subprocess.TimeoutExpired:
+        reason = "timeout after 120 seconds"
+    except FileNotFoundError:
+        reason = "powershell not found"
+    except OSError:
+        reason = "cannot run powershell"
+    except Exception:
+        reason = "check failed"
+    print(f"codex_run: sandbox access check skipped: {reason}", file=sys.stderr)
+
+
 def build_command(args, codex, out):
     command = [codex, "exec"]
     if args.command == "exec":
@@ -236,6 +301,7 @@ def main(argv=None):
             print("codex_run: codex not found on PATH", file=sys.stderr)
             print("next: install codex or fix PATH")
             return 127
+        sandbox_preflight(args.repo if args.command == "exec" else Path.cwd())
         previous = None
         if out.exists():
             previous = out.with_name(f"{out.stem}.prev{out.suffix}")

@@ -18,4 +18,4 @@ Each round:
 
 Stop early when a round ends with zero findings from both passes and a green gate: more rounds on an unchanged diff produce invented findings. Stop at the cap otherwise.
 
-Report in five lines: rounds run, findings found and fixed per round, open findings with their reason, gate result, and whether the change is ready for the ship or merge skill. Never push, never commit in this skill unless the user's instruction included it.
+Report in five lines: rounds run, findings found and fixed per round, open findings with their reason, gate result, and whether the change is ready for the takeoff or merge skill. Never push, never commit in this skill unless the user's instruction included it.

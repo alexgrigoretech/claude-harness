@@ -2,13 +2,23 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 import codex_run
+
+
+CLEAN_SANDBOX = "scanned=10 repaired=0 failed=0 granted=0\n"
+POWERSHELL = shutil.which("powershell") if sys.platform == "win32" else None
+
+
+def preflight_result(stdout=CLEAN_SANDBOX, returncode=0, stderr=""):
+    return subprocess.CompletedProcess([], returncode, stdout, stderr)
 
 
 HEADER = (
@@ -38,6 +48,7 @@ class CodexRunTests(unittest.TestCase):
         self.configure({"codex_model": "fixture-model"})
         self.repo = self.home / "repo"
         self.repo.mkdir()
+        (self.repo / ".git").mkdir()
         self.prompt = self.home / "brief.md"
         self.prompt.write_bytes(b"Write a report.\n")
         self.out = self.home / "reports" / "out.md"
@@ -45,6 +56,8 @@ class CodexRunTests(unittest.TestCase):
         self.enterContext(mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}))
         self.which = self.enterContext(mock.patch.object(codex_run.shutil, "which", return_value="/bin/codex.CMD"))
         self.popen = self.enterContext(mock.patch.object(codex_run.subprocess, "Popen", side_effect=AssertionError("real process forbidden")))
+        self.enterContext(mock.patch.object(codex_run.sys, "platform", "win32"))
+        self.preflight = self.enterContext(mock.patch.object(codex_run.subprocess, "run", return_value=preflight_result()))
         self.run = self.enterContext(mock.patch.object(codex_run, "run_codex", side_effect=self.fake_run))
         self.child_code = 0
         self.child_log = HEADER + "user\nWrite a report.\ncodex\nFinished.\n"
@@ -85,6 +98,143 @@ class CodexRunTests(unittest.TestCase):
         self.assertTrue(errors.startswith("codex_run: "))
         self.assertEqual(output, "next: fix the arguments and run again\n")
         self.run.assert_not_called()
+        self.preflight.assert_not_called()
+
+    def test_sandbox_preflight_enabled_by_platform_and_setting(self):
+        cases = [
+            ("linux", mock.sentinel.missing, False),
+            ("win32", False, False),
+            ("win32", mock.sentinel.missing, True),
+            ("win32", True, True),
+            ("win32", None, True),
+            ("win32", 0, True),
+            ("win32", "false", True),
+            ("win32", "", True),
+            ("win32", [], True),
+            ("win32", {}, True),
+        ]
+        for platform, value, expected in cases:
+            platform_patch = mock.patch.object(codex_run.sys, "platform", "linux") if platform == "linux" else contextlib.nullcontext()
+            with self.subTest(platform=platform, value=value), platform_patch:
+                machine = {"codex_model": "fixture-model"}
+                if value is not mock.sentinel.missing:
+                    machine["codex_sandbox_repair"] = value
+                self.configure(machine)
+                self.preflight.reset_mock()
+                self.assertEqual(self.invoke()[0], 0)
+                if expected:
+                    self.preflight.assert_called_once()
+                else:
+                    self.preflight.assert_not_called()
+                self.popen.assert_not_called()
+
+    def test_sandbox_preflight_exec_and_resume_roots(self):
+        working = self.repo / "nested" / "folder"
+        working.mkdir(parents=True)
+        for command in ("exec", "resume"):
+            with self.subTest(command=command), mock.patch.object(codex_run.Path, "cwd", return_value=working):
+                self.preflight.reset_mock()
+                self.run.reset_mock()
+
+                def check_before_launch(*args, **kwargs):
+                    self.assertTrue(self.out.parent.is_dir())
+                    self.assertTrue(self.log.parent.is_dir())
+                    self.which.assert_called_with("codex")
+                    self.run.assert_not_called()
+                    return preflight_result()
+
+                self.preflight.side_effect = check_before_launch
+                code, _, errors = self.invoke(self.arguments(command))
+                self.assertEqual((code, errors), (0, ""))
+                self.preflight.assert_called_once_with([
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+                    str(Path(codex_run.__file__).resolve().with_name("codex_sandbox_acl.ps1")), "-Root", str(self.repo.resolve()),
+                ], capture_output=True, text=True, timeout=120)
+
+    def test_sandbox_preflight_nearest_root_by_layout(self):
+        nested = self.repo / "nested" / "folder"
+        nested.mkdir(parents=True)
+        worktree = self.repo / "worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: fixture\n", encoding="utf-8")
+        for layout, path, root in (("nested", nested, self.repo), ("worktree", worktree, worktree)):
+            with self.subTest(layout=layout):
+                self.preflight.reset_mock()
+                code, _, errors = self.invoke(self.arguments() + ["--repo", str(path)])
+                self.assertEqual((code, errors), (0, ""))
+                self.preflight.assert_called_once()
+                self.assertEqual(self.preflight.call_args.args[0][-2:], ["-Root", str(root.resolve())])
+
+    def test_sandbox_preflight_without_git_root_is_silent(self):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(Path, "exists", return_value=False):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                codex_run.sandbox_preflight(self.home)
+        self.preflight.assert_not_called()
+        self.popen.assert_not_called()
+        self.assertEqual((stdout.getvalue(), stderr.getvalue()), ("", ""))
+
+    def test_sandbox_preflight_output_shapes(self):
+        cases = [
+            (CLEAN_SANDBOX.rstrip("\n"), ""),
+            ("scanned=10 repaired=3 failed=0 granted=0", "sandbox access: repaired 3, failed 0"),
+            ("scanned=10 repaired=0 failed=2 granted=0", "sandbox access: repaired 0, failed 2; run an elevated owner reset for the failed items"),
+            ("scanned=10 repaired=0 failed=0 granted=1", "sandbox access: repaired 0, failed 0, root grant added"),
+            ("scanned=10 repaired=3 failed=2 granted=1", "sandbox access: repaired 3, failed 2, root grant added; run an elevated owner reset for the failed items"),
+            ("scanned=20000 repaired=0 failed=0 granted=0 truncated=1", "sandbox access: repaired 0, failed 0; scan stopped at the item limit"),
+            ("scanned=20000 repaired=3 failed=2 granted=1 truncated=1", "sandbox access: repaired 3, failed 2, root grant added; run an elevated owner reset for the failed items; scan stopped at the item limit"),
+            ("skipped=root-not-owned", "sandbox access check skipped: root-not-owned"),
+            ("garbage", "sandbox access check skipped: unexpected output"),
+            ("", "sandbox access check skipped: unexpected output"),
+            ("scanned=10 repaired=0 failed=0 granted=2", "sandbox access check skipped: unexpected output"),
+        ]
+        for line, message in cases:
+            with self.subTest(line=line):
+                self.preflight.return_value = preflight_result("diagnostic\n" + line + "\n\n")
+                code, output, errors = self.invoke()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, f"codex_run: {message}\n" if message else "")
+                self.assertEqual(len(output.splitlines()), 3)
+                self.assertTrue(output.splitlines()[-1].startswith("next: read "))
+
+    def test_sandbox_preflight_nonzero_exit_is_skipped(self):
+        for stderr, detail in (("", ""), (" \n\t\n", ""), ("\n  failure  \nextra detail\n", ": failure"), ("\n" + "x" * 150 + "\nextra detail\n", ": " + "x" * 120)):
+            with self.subTest(stderr=stderr):
+                self.preflight.return_value = preflight_result("scanned=10 repaired=3 failed=0 granted=0\n", returncode=7, stderr=stderr)
+                code, output, errors = self.invoke()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, f"codex_run: sandbox access check skipped: powershell exit 7{detail}\n")
+                self.assertTrue(output.splitlines()[-1].startswith("next: read "))
+
+    def test_sandbox_preflight_errors_are_swallowed(self):
+        cases = [
+            (subprocess.TimeoutExpired("powershell", 120), "timeout after 120 seconds"),
+            (FileNotFoundError(), "powershell not found"),
+            (OSError("denied\nextra detail"), "cannot run powershell"),
+            (ValueError("invalid response"), "check failed"),
+        ]
+        for error, reason in cases:
+            with self.subTest(error=error):
+                self.preflight.side_effect = error
+                code, output, errors = self.invoke()
+                self.assertEqual(code, 0)
+                self.assertEqual(errors, f"codex_run: sandbox access check skipped: {reason}\n")
+                self.assertTrue(output.splitlines()[-1].startswith("next: read "))
+
+    def test_sandbox_preflight_preserves_stdout_and_exit_code(self):
+        for child_code, report, expected in ((0, b"report\n", 0), (0, None, 2), (1, None, 1), (130, None, 130)):
+            with self.subTest(child_code=child_code, report=report):
+                if self.out.exists():
+                    self.out.unlink()
+                self.child_code, self.child_report = child_code, report
+                self.configure({"codex_model": "fixture-model", "codex_sandbox_repair": False})
+                baseline = self.invoke()
+                self.configure({"codex_model": "fixture-model"})
+                self.preflight.return_value = preflight_result("scanned=10 repaired=3 failed=2 granted=1\n")
+                code, output, errors = self.invoke()
+                self.assertEqual(code, expected)
+                self.assertEqual((code, output), baseline[:2])
+                self.assertEqual(errors, "codex_run: sandbox access: repaired 3, failed 2, root grant added; run an elevated owner reset for the failed items\n")
 
     def test_success_and_exec_command(self):
         code, output, errors = self.invoke(self.arguments() + ["--skip-git-repo-check"])
@@ -387,6 +537,7 @@ class CodexRunTests(unittest.TestCase):
         self.which.return_value = None
         self.assertEqual(self.invoke(), (127, "next: install codex or fix PATH\n", "codex_run: codex not found on PATH\n"))
         self.run.assert_not_called()
+        self.preflight.assert_not_called()
 
     def test_codex_disappears_before_launch(self):
         self.run.side_effect = FileNotFoundError()
@@ -468,6 +619,133 @@ class ParsingTests(unittest.TestCase):
                     codex_run.main(arguments)
                 self.assertEqual(raised.exception.code, 0)
                 self.assertIn(codex_run.EXIT_HELP, " ".join(output.getvalue().split()))
+
+
+class SandboxScriptTests(unittest.TestCase):
+    def run_script(self, root, env=None, dry_run=False):
+        script = Path(codex_run.__file__).resolve().with_name("codex_sandbox_acl.ps1")
+        command = [POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script), "-Root", str(root)]
+        if dry_run:
+            command.append("-DryRun")
+        result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60)
+        if result.stdout.strip() == "skipped=root-not-owned":
+            self.skipTest("root is not owned by the current account")
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        lines = result.stdout.splitlines()
+        self.assertTrue(lines, result.stderr)
+        self.assertRegex(lines[-1], r"^scanned=\d+ repaired=\d+ failed=\d+ granted=[01](?: truncated=1)?$")
+        return dict(field.split("=") for field in lines[-1].split())
+
+    @contextlib.contextmanager
+    def repair_root(self, names, grant_current=False):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            root, source = base / "root", base / "source"
+            root.mkdir()
+            source.mkdir()
+            env = dict(os.environ, ACL_ROOT=str(root), ACL_SOURCE=str(source))
+            identity = subprocess.run([
+                POWERSHELL, "-NoProfile", "-Command",
+                "$id = [System.Security.Principal.WindowsIdentity]::GetCurrent(); "
+                "$principal = New-Object System.Security.Principal.WindowsPrincipal($id); "
+                "[pscustomobject]@{sid = $id.User.Value; "
+                "elevated = $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)} | ConvertTo-Json -Compress",
+            ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(identity.returncode, 0, identity.stderr)
+            identity = json.loads(identity.stdout)
+            if identity["elevated"]:
+                self.skipTest("requires an unelevated process")
+            initial = self.run_script(root, dry_run=True)
+            if not grant_current:
+                self.assertEqual(initial["granted"], "1", "fixture must require a root grant")
+            real_icacls = Path(os.environ["SystemRoot"]) / "System32" / "icacls.exe"
+            grants = ["*S-1-1-0:(OI)(CI)R"]
+            if grant_current:
+                grants.append(f"*{identity['sid']}:(OI)(CI)F")
+            result = subprocess.run([str(real_icacls), str(root), "/grant", *grants], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            for name in names:
+                (source / name).write_text("fixture\n", encoding="utf-8")
+            setup = subprocess.run([
+                POWERSHELL, "-NoProfile", "-Command",
+                "$ErrorActionPreference = 'Stop'; "
+                "foreach ($item in Get-ChildItem -LiteralPath $env:ACL_SOURCE) { "
+                "$acl = Get-Acl -LiteralPath $item.FullName; "
+                "$acl.SetAccessRuleProtection($false, $true); "
+                "Set-Acl -LiteralPath $item.FullName -AclObject $acl; "
+                "Move-Item -LiteralPath $item.FullName -Destination $env:ACL_ROOT }; "
+                "foreach ($item in Get-ChildItem -LiteralPath $env:ACL_ROOT) { "
+                "$acl = Get-Acl -LiteralPath $item.FullName; "
+                "$entries = @($acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]) | "
+                "ForEach-Object { $_.IdentityReference.Value }); "
+                "[pscustomobject]@{protected = $acl.AreAccessRulesProtected; "
+                "hasRootEntry = $entries -contains 'S-1-1-0'} | ConvertTo-Json -Compress }",
+            ], env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(setup.returncode, 0, setup.stderr)
+            candidates = [json.loads(line) for line in setup.stdout.splitlines()]
+            self.assertEqual(len(candidates), len(names))
+            for candidate in candidates:
+                self.assertEqual(candidate, {"protected": False, "hasRootEntry": False})
+            (root / "z-later.txt").write_text("fixture\n", encoding="utf-8")
+            stub = base / "stub"
+            stub.mkdir()
+            (stub / "icacls.cmd").write_text(
+                '@echo off\n'
+                'echo %~1 %~2>>"%ACL_CALL_LOG%"\n'
+                'if "%~1"=="%ACL_FAIL_PATH%" (\n'
+                '  echo fixture access denied 1>&2\n'
+                '  exit /b 5\n'
+                ')\n'
+                '"%ACL_REAL_ICACLS%" %*\n'
+                'exit /b %errorlevel%\n', encoding="utf-8",
+            )
+            env.update(ACL_REAL_ICACLS=str(real_icacls), ACL_CALL_LOG=str(base / "calls.txt"))
+            env["PATH"] = str(real_icacls.parent) + os.pathsep + env["PATH"]
+            yield root, stub, env
+
+    @unittest.skipUnless(POWERSHELL, "requires Windows and powershell")
+    def test_real_script_root_grant_stderr_continues(self):
+        with self.repair_root(["a-repairable.txt"]) as (root, stub, env):
+            env.update(ACL_FAIL_PATH=str(root), PATH=str(stub) + os.pathsep + env["PATH"])
+            summary = self.run_script(root, env=env)
+            self.assertEqual(summary, {"scanned": "2", "repaired": "1", "failed": "0", "granted": "0"})
+            self.assertIn(f"{root} /grant", Path(env["ACL_CALL_LOG"]).read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(POWERSHELL, "requires Windows and powershell")
+    def test_real_script_repair_stderr_continues(self):
+        with self.repair_root(["a-stubborn.txt", "b-repairable.txt"], grant_current=True) as (root, stub, env):
+            stubborn = root / "a-stubborn.txt"
+            env.update(ACL_FAIL_PATH=str(stubborn), PATH=str(stub) + os.pathsep + env["PATH"])
+            summary = self.run_script(root, env=env)
+            self.assertEqual(summary, {"scanned": "3", "repaired": "1", "failed": "1", "granted": "0"})
+            calls = Path(env["ACL_CALL_LOG"]).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(calls, [
+                f"{stubborn} /setowner", f"{stubborn} /reset",
+                f"{root / 'b-repairable.txt'} /setowner", f"{root / 'b-repairable.txt'} /reset",
+            ])
+
+    @unittest.skipUnless(POWERSHELL, "requires Windows and powershell")
+    def test_real_script_repairs_moved_file(self):
+        with self.repair_root(["a-repairable.txt"], grant_current=True) as (root, stub, env):
+            summary = self.run_script(root, env=env)
+            self.assertEqual(summary, {"scanned": "2", "repaired": "1", "failed": "0", "granted": "0"})
+
+    @unittest.skipUnless(POWERSHELL, "requires Windows and powershell")
+    def test_real_script_dry_run(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            nested = root / "nested"
+            nested.mkdir()
+            (root / "first.txt").write_text("fixture\n", encoding="utf-8")
+            (nested / "second.txt").write_text("fixture\n", encoding="utf-8")
+            script = Path(codex_run.__file__).resolve().with_name("codex_sandbox_acl.ps1")
+            result = subprocess.run([
+                POWERSHELL, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-Root", str(root), "-DryRun",
+            ], capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+            self.assertRegex(lines[-1], r"^(?:skipped=root-not-owned|scanned=3 repaired=0 failed=0 granted=[01])$")
 
 
 class ChildProcessTests(unittest.TestCase):

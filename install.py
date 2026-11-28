@@ -739,6 +739,14 @@ def install_statusline(installer, repo, home, machine):
     return True
 
 
+def update_statusline_refresh(statusline, progress_line, statusline_available):
+    if isinstance(statusline, dict) and statusline.get("command") == STATUSLINE_COMMAND:
+        if progress_line and statusline_available:
+            statusline.setdefault("refreshInterval", 10)
+        elif not progress_line and statusline.get("refreshInterval") == 10:
+            statusline.pop("refreshInterval")
+
+
 PROXY_SH = r"""#!/bin/sh
 # Written by install.py from the machine's proxy block. HARNESS_PROXY=off forces the own login.
 {resolve}
@@ -960,7 +968,7 @@ The argument is the prompt to run on `{name}`; it may start with a slash command
 
 1. Write the argument verbatim to `<scratchpad>/remote-{name}-<timestamp>.md` (the session scratchpad, never the project).
 2. Short prompts (a question, a status, a one step task): run `python {tool} {name} --prompt-file <that file>` from the Bash tool and relay the stdout answer; the stderr footer carries the session id, turns, duration and cost; a `permission denied` block in stderr means the remote session was blocked and the user must decide.
-3. Long prompts (anything starting with `/auto`, `/ship`, or a task that would run Codex): add `--detach`, print the run id, then poll `python {tool} {name} --collect` no more than once every five minutes (Monitor or a background Bash loop), and relay the result when it arrives. Exit 4 means still running. Exit 3 means finished without a result. The tool passes a headless system prompt telling the remote session to keep long jobs in the foreground or under setsid nohup; `--no-preamble` skips it.
+3. Long prompts (anything starting with `/auto`, `/takeoff`, or a task that would run Codex): add `--detach`, print the run id, then poll `python {tool} {name} --collect` no more than once every five minutes (Monitor or a background Bash loop), and relay the result when it arrives. Exit 4 means still running. Exit 3 means finished without a result. The tool passes a headless system prompt telling the remote session to keep long jobs in the foreground or under setsid nohup; `--no-preamble` skips it.
 4. Follow-ups in the same remote conversation: add `--continue`. Collect a detached run first; `--continue` refuses an uncollected run. Use `--resume <session id>` to choose a session explicitly.
 5. `--cwd <folder>` runs in another folder on that machine; `--dry-run` shows the exact command without running it. For an ssh entry, from Git Bash prefix the command with `MSYS_NO_PATHCONV=1` and quote the value, such as `--cwd '/srv/app'` or `--cwd '~/x'`. This disables path conversion for every argument, so give `--prompt-file` and `--machine-json` values as Windows paths such as `C:/Users/...` or `F:/...`, not `/c/Users/...` forms, to avoid a `No such file or directory` error.
 
@@ -1164,6 +1172,7 @@ def install_proxy(installer, machine, statusline_installed, key, conflicts=()):
         })
         if statusline_installed:
             settings.setdefault("statusLine", {"type": "command", "command": STATUSLINE_COMMAND, "padding": 0})
+        update_statusline_refresh(settings.get("statusLine"), machine.get("progress_line", True), statusline_installed)
         existing = config_path.read_bytes().decode("utf-8-sig") if config_path.is_file() else ""
         effort = machine.get("codex_effort", DEFAULT_CODEX_EFFORT)
         effort_line = f'model_reasoning_effort = {json.dumps(effort)}\n' if effort is not None else ""
@@ -1172,7 +1181,7 @@ def install_proxy(installer, machine, statusline_installed, key, conflicts=()):
             if previous_effort:
                 effort_line = (previous_effort[1] + previous_effort[2]).decode("utf-8")
         config = PROXY_CODEX_CONFIG.format(
-            model=json.dumps(machine.get("codex_model", "gpt-6.1-sol")), base_url=json.dumps(base + "/v1"),
+            model=json.dumps(machine.get("codex_model", "gpt-6.2-sol")), base_url=json.dumps(base + "/v1"),
             catalog_url=json.dumps(base + "/v1/models"), token=json.dumps(key), effort_line=effort_line,
         )
         match = re.search(r"^\[projects\.", existing, re.MULTILINE)
@@ -1193,7 +1202,7 @@ def install_proxy(installer, machine, statusline_installed, key, conflicts=()):
 def conditional_markdown_condition(condition, machine, repo):
     negated = condition.startswith("!")
     condition = condition[1:] if negated else condition
-    defaults = {"codex_first": True, "harvest": True, "design": True, "plan_tools": True, "publish": False, "statusline": True, "client": False}
+    defaults = {"codex_first": True, "harvest": True, "design": True, "plan_tools": True, "publish": False, "statusline": True, "progress_line": True, "client": False}
     if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", condition):
         if condition not in defaults and condition not in machine:
             raise ValueError(f"unknown condition: {condition}")
@@ -1381,14 +1390,19 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
     settings = existing if isinstance(existing, dict) else {}
     statusline = settings.get("statusLine")
     harness_statusline = isinstance(statusline, dict) and statusline.get("command") == STATUSLINE_COMMAND
-    if machine.get("statusline", True):
+    statusline_enabled = machine.get("statusline", True)
+    progress_line = machine.get("progress_line", True)
+    if statusline_enabled:
         if "statusLine" in settings and not harness_statusline:
             if installer is not None:
                 installer.action(home / ".claude" / "settings.json", "statusLine kept (existing custom status line)")
         elif statusline_available:
             settings["statusLine"] = {"type": "command", "command": STATUSLINE_COMMAND, "padding": 0}
+            if harness_statusline and "refreshInterval" in statusline:
+                settings["statusLine"]["refreshInterval"] = statusline["refreshInterval"]
     elif harness_statusline:
         settings.pop("statusLine")
+    update_statusline_refresh(settings.get("statusLine"), progress_line, statusline_available)
     hooks = ensure_dict(settings, "hooks")
     hook_dir = home / ".claude" / "hooks"
     interpreter = Path(sys.executable)
@@ -1475,6 +1489,16 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
         }
     )
     hooks["PostToolUse"] = post
+
+    for event in ("UserPromptSubmit", "Stop"):
+        entries = hooks.get(event)
+        if not isinstance(entries, list):
+            entries = []
+        entries = [entry for entry in entries if not entry_mentions(entry, ("turn_progress",))]
+        if progress_line and statusline_enabled and statusline_available:
+            entries.append({"hooks": [command_hook(interpreter, hook_dir / "turn_progress.py")]})
+        if entries or event in hooks:
+            hooks[event] = entries
 
     desired = machine.get("settings")
     if not isinstance(desired, dict):
@@ -2165,7 +2189,7 @@ def build_bundle(options):
     try:
         machine = deep_merge(machine, local_machine, replace_whole=frozenset({"statusline_weather"}))
         flags = validate_machine_flags(
-            machine, {"harvest": True, "design": True, "plan_tools": True, "publish": False, "codex_first": True, "statusline": True},
+            machine, {"harvest": True, "design": True, "plan_tools": True, "publish": False, "codex_first": True, "statusline": True, "progress_line": True},
             lambda key: local_relative if key in local_machine else f"machines/{name}.json",
         )
         validate_machine_python(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
@@ -2177,6 +2201,7 @@ def build_bundle(options):
         bundle_excluded = validate_bundle_exclude(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         flags.pop("codex_first")
         flags.pop("statusline")
+        flags.pop("progress_line")
         entries = bundle_file_entries(options["repo"], name, date, gate_record, machine=machine, packs=packs, excluded=bundle_excluded, **flags)
     except ValueError as exc:
         print(f"bundle refused: {exc}")
@@ -2386,7 +2411,7 @@ def install(options):
         tracked_flags = validate_machine_flags(read_json(tracked_path), {"publish": False}, lambda key: tracked_path)
         sources = {}
         machine = load_machine(options["repo"], name, home=options["home"], sources=sources)
-        flags = validate_machine_flags(machine, {"codex_first": True, "design": True, "publish": False, "statusline": True}, sources.__getitem__)
+        flags = validate_machine_flags(machine, {"codex_first": True, "design": True, "publish": False, "statusline": True, "progress_line": True}, sources.__getitem__)
         validate_machine_python(machine, sources.__getitem__)
         validate_machine_efforts(machine, sources.__getitem__)
         validate_gh_accounts(machine, sources.__getitem__)

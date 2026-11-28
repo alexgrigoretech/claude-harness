@@ -461,7 +461,7 @@ def configured_machine_value(key, default, home=None):
 
 
 def configured_codex_model(home=None):
-    return configured_machine_value("codex_model", "gpt-6.1-sol", home)
+    return configured_machine_value("codex_model", "gpt-6.2-sol", home)
 
 
 def configured_muse_model(home=None):

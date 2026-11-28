@@ -5,7 +5,7 @@ description: 'Interview the person for the local context this machine still need
 
 # Setup
 
-The shared CLAUDE.md and the committed machine file travel in every bundle; everything about the person and the engagement lives in two local files no install overwrites. This skill fills them by asking, not by leaving placeholders. Ask everything the machine needs in as few rounds as possible, show the files before writing them, then apply.
+The shared CLAUDE.md and the committed machine file travel in every bundle; everything about the person and the engagement lives in two local files. No install overwrites `machine.local.json` in the home (it is merged over the install folder's `machines/<name>.local.json` and wins on a conflict). An install rewrites the home `machine.local.md` only where the install folder carries `machines/<name>.local.md`, keeping a filled Who I am section when the supplied one is missing or a placeholder; on such a machine the install folder's file is the one to edit. This skill fills them by asking, not by leaving placeholders. Ask everything the machine needs in as few rounds as possible, show the files before writing them, then apply.
 
 ## 1. Read what is there
 
@@ -26,12 +26,13 @@ Run these first so the questions carry defaults instead of blanks:
 git config --global user.name; git config --global user.email
 gh auth status
 codex --version
+codex exec --skip-git-repo-check -m gpt-6.2-sol "reply with the single word ok" < /dev/null
 codex exec --skip-git-repo-check -m gpt-6.1-sol "reply with the single word ok" < /dev/null
 codex exec --skip-git-repo-check -m gpt-5.6-sol "reply with the single word ok" < /dev/null
 python --version
 ```
 
-Run the Codex probe through the Bash tool (Git Bash), not PowerShell, because PowerShell 5.1 rejects the `< /dev/null` redirection; the `--skip-git-repo-check` flag is there because a first-run session is usually not inside a git repository. Run the gpt-6.1-sol probe first and run the gpt-5.6-sol probe only if the first returns an unknown model error; record whichever answers as `codex_model` in the local json and confirm it with the provider line of the exec header. When neither answers, record no model and set `codex_first` false; report login, network or shell failures as such rather than trying the fallback. Read the interpreter that runs the hooks from the hook commands in `~/.claude/settings.json`; that is the interpreter install.py must run with.
+Run the Codex probe through the Bash tool (Git Bash), not PowerShell, because PowerShell 5.1 rejects the `< /dev/null` redirection; the `--skip-git-repo-check` flag is there because a first-run session is usually not inside a git repository. Run the gpt-6.2-sol probe first (it needs Codex CLI 0.166.0 or newer), then the gpt-6.1-sol probe and then the gpt-5.6-sol probe, each only if the one before returns an unknown model error; record the first that answers as `codex_model` in the local json and confirm it with the provider line of the exec header. When neither answers, record no model and set `codex_first` false; report login, network or shell failures as such rather than trying the fallback. Read the interpreter that runs the hooks from the hook commands in `~/.claude/settings.json`; that is the interpreter install.py must run with.
 
 ## 3. Ask
 

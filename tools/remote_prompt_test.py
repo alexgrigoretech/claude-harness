@@ -411,10 +411,10 @@ class RemotePromptTest(unittest.TestCase):
         self.seed_sessions()
         for flags in (("--continue",), ("--resume", "chosen-session")):
             with self.subTest(flags=flags):
-                self.assertEqual(self.invoke("/ship", *flags)[0], 0)
+                self.assertEqual(self.invoke("/takeoff", *flags)[0], 0)
                 argv = shlex.split(self.process.call_args.args[0][-1])
                 self.assertEqual(argv[-2:], SYSTEM_FLAGS)
-                self.assertEqual(self.process.call_args.kwargs["input"], b"/ship")
+                self.assertEqual(self.process.call_args.kwargs["input"], b"/takeoff")
 
     def test_worker_no_preamble(self):
         self.configure({})
