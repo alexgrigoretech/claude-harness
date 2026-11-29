@@ -92,7 +92,7 @@ icons: "none; marks are drawn in inline SVG with the tokens above"
 
 # PR brief design
 
-A printed A4 document in two pages for the person who merges a pull request without reading the diff. Points are the unit in the template (the type scale above is the pixel equivalent of 7.5, 8, 10, 10.5, 16 and 22pt); the checker enforces only the colors and pixel values, so the spacing steps in points (2, 4, 6, 8, 12, 16 and 24) and the 8pt type floor are checked by reading the render. Text inside an SVG is sized in pixels: 11px is the smallest (8.25pt).
+A printed A4 document in three pages for the person who merges a pull request without reading the diff. Points are the unit in the template (the type scale above is the pixel equivalent of 7.5, 8, 10, 10.5, 16 and 22pt); the checker enforces only the colors and pixel values, so the spacing steps in points (2, 4, 6, 8, 12, 16 and 24) and the 8pt type floor are checked by reading the render. Text inside an SVG is sized in pixels: 11px is the smallest (8.25pt).
 
 ## The one bold element
 
@@ -116,11 +116,11 @@ Three levels: the headline (display, 22pt, ink), section headings and the large 
 
 ## Layout
 
-A4 portrait, margins 13, 14, 12 and 14mm, one column of 182mm. Page one stacks the masthead, the number strip with its ratio bar, before and after as a pair, the big picture box and the two progress rings anchored to the bottom. Page two stacks a short masthead, the diagram panel that takes the free height, the lines per file with the kind donut beside them, review and tests as a pair, and what comes next. Exactly two pages; a third page is a defect.
+A4 portrait, margins 13, 14, 12 and 14mm, one column of 182mm. Page one stacks the masthead, the number strip with its ratio bar, before and after as a pair, the big picture box and the two progress rings anchored to the bottom. Page two stacks a short masthead, what was achieved, the steps of how it was done, and constraints beside gaps as a pair; its free space stays at the bottom. Page three stacks a short masthead, the diagram panel that takes the free height, the lines per file with the kind donut beside them, review and tests as a pair, and what comes next. Exactly three pages; a fourth page is a defect.
 
 ## States
 
-The template covers: state open, merged or draft; tests passing or failing (class `fail`); a review with fixed, declined, follow-up, open and unknown outcomes; an unreviewed PR (one open segment); one to eight file rows, folders or an "other files" row past that. A dense render (twelve files, failing tests, unreviewed, open, a two line title) must still be two pages.
+The template covers: state open, merged or draft; tests passing or failing (class `fail`); a review with fixed, declined, follow-up, open and unknown outcomes; an unreviewed PR (one open segment); one to eight file rows, folders or an "other files" row past that. Gaps carry one of four state pills: closed, known limit, not tested, follow-up. A dense render (twelve files, failing tests, unreviewed, open, a two line title, five steps, five gaps) must still be three pages.
 
 ## Copy voice
 
@@ -128,6 +128,7 @@ Plain words for a reader who did not write the code. Sentence case everywhere. N
 
 ## Decisions
 
+- 2026-11-29: a third page between the summary and the evidence explains in words what was achieved, how, the constraints and the gaps, and the diagram moves to the evidence page, where it fit at full density; the gaps list is where closed review findings and known limits live instead of becoming follow-up PRs.
 - 2026-11-29: the number strip (added, removed, net, files, commits, tests) stays because the owner asked for the lines changed, plus and minus, on the brief; it has no boxes, no icons and smaller numbers than the headline, so it reads as a ledger line, not a stat row.
 - 2026-11-29: the paper is pure white (`neutral.50`) because the brief is printed or read as a PDF page; tinting it would only grey the paper.
 - 2026-11-29: the fonts load from Google Fonts at render time (the render tool waits for network idle). Offline, the stacks fall back to Segoe UI or the system sans, Georgia and Consolas, which keeps the layout but loses the display face.

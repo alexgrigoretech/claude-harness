@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- Two page A4 PR brief. Fill every placeholder comment, keep the structure, render with tools/render_design.py --pdf. -->
+<!-- Three page A4 PR brief. Fill every placeholder comment, keep the structure, render with tools/render_design.py --pdf. -->
 <title>PR brief</title>
 <!-- Set the title to "PR brief <repo> <number>" once the number exists; comments inside the title element are not comments, the browser reads them as text. Tokens and intent: DESIGN.md next to this file. -->
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
@@ -25,9 +25,27 @@
   p { margin: 0; }
   code, .mono { font-family: var(--mono); font-size: 0.92em; }
 
-  /* Exactly two pages: page one is the high level read (numbers, before and after, risks, progress), page two the detail (mechanism, lines per file, review, next). */
+  /* Exactly three pages: page one is the high level read (numbers, before and after, risks, progress), page two the narrative (what was achieved, the steps taken, the constraints, the gaps), page three how it works and the evidence (diagram, lines per file, review, tests, next). */
   .page { min-height: 268mm; display: flex; flex-direction: column; gap: 16pt; break-after: page; }
-  .page:last-of-type { break-after: auto; gap: 12pt; }
+  .page:not(.story) { gap: 12pt; }
+  .page:last-of-type { break-after: auto; }
+
+  .achieved p + p { margin-top: 6pt; }
+  .achieved p { max-width: 170mm; }
+  .steps { list-style: none; counter-reset: step; margin: 0; padding: 0; }
+  .steps li { counter-increment: step; display: grid; grid-template-columns: 18pt 1fr; gap: 6pt; align-items: baseline; padding: 4pt 0; border-top: 1px solid var(--rule); }
+  .steps li::before { content: counter(step); font: 600 10pt/1 var(--sans); color: var(--muted); }
+  .steps strong { font-family: var(--sans); font-size: 9.5pt; }
+  .constraints { margin: 0; padding-left: 13pt; }
+  .constraints li { margin-bottom: 4pt; }
+  .gaps { list-style: none; margin: 0; padding: 0; }
+  .gaps li { display: grid; grid-template-columns: 1fr auto; gap: 8pt; align-items: baseline; padding: 4pt 0; border-top: 1px solid var(--rule); }
+  .gap-state { font: 600 7.5pt/1 var(--sans); padding: 3pt 7pt; border-radius: 9999px; white-space: nowrap; }
+  .g-closed { background: var(--panel); color: var(--muted); }
+  .g-limit { background: var(--warn-soft); color: var(--warn); }
+  .g-untested { background: var(--bad-soft); color: var(--bad); }
+  .g-follow { background: var(--accent-soft); color: var(--accent); }
+  .pair.limits { grid-template-columns: 1fr 1.25fr; }
 
   .mast { border-bottom: 2px solid var(--ink); padding-bottom: 9pt; }
   .eyebrow { display: flex; align-items: center; gap: 7pt; font: 600 8.5pt/1 var(--sans); }
@@ -248,10 +266,10 @@
       </div>
     </div>
   </div>
-  <footer class="foot"><span><!-- project -->, <span class="prn"><!-- n --></span></span><span>page 1 of 2</span></footer>
+  <footer class="foot"><span><!-- project -->, <span class="prn"><!-- n --></span></span><span>page 1 of 3</span></footer>
 </section>
 
-<!-- Page two: the detail. -->
+<!-- Page two: what was achieved, how, the constraints and the gaps. -->
 <section class="page">
   <header class="mast mini">
     <div class="eyebrow">
@@ -260,11 +278,57 @@
       <span class="state open"><!-- state, same as page one --></span>
       <span class="route"><!-- the area of the code, a few words --></span>
     </div>
-    <h1>How it works</h1>
+    <h1>What was achieved and how</h1>
+  </header>
+
+  <section class="achieved">
+    <h2>What was achieved</h2>
+    <p><!-- Two or three sentences, deeper than page one: what the feature does now, for whom, and what it replaced. --></p>
+    <p><!-- One or two sentences: the result that proves it, in plain words (a render, a run, a count with its command). --></p>
+  </section>
+
+  <section>
+    <h2>How it was done</h2>
+    <ol class="steps">
+      <!-- Three to five steps in the order they happened: the approach and the decisions that shaped it, a bold lead and one sentence each. -->
+      <li><span><strong><!-- Lead. --></strong> <!-- One sentence. --></span></li>
+    </ol>
+  </section>
+
+  <div class="pair limits">
+    <section>
+      <h2>Constraints</h2>
+      <ul class="constraints">
+        <!-- Two to four things that bounded the work: a house rule, a platform, a compatibility promise, a budget. One line each. -->
+        <li><!-- constraint --></li>
+      </ul>
+    </section>
+    <section>
+      <h2>Gaps</h2>
+      <ul class="gaps">
+        <!-- Everything the feature does not do or did not prove, one line each with a state: g-closed (a review finding closed with its reason), g-limit (a known limit, by design), g-untested (a path no run covered), g-follow (can break something real; waits on the person's go). Write "None known" with g-closed when there is nothing. -->
+        <li><span><!-- gap and its reason --></span><span class="gap-state g-closed">closed</span></li>
+      </ul>
+    </section>
+  </div>
+
+  <footer class="foot"><span><!-- project -->, <span class="prn"><!-- n --></span></span><span>page 2 of 3</span></footer>
+</section>
+
+<!-- Page three: how it works and the evidence. -->
+<section class="page">
+  <header class="mast mini">
+    <div class="eyebrow">
+      <span class="project"><!-- project --></span>
+      <span class="prn"><!-- n --></span>
+      <span class="state open"><!-- state, same as page one --></span>
+      <span class="route"><!-- the area of the code, a few words --></span>
+    </div>
+    <h1>How it works and the evidence</h1>
   </header>
 
   <section class="figure">
-    <!-- viewBox 688 wide, so one unit is one CSS pixel and 8.5pt text stays 8.5pt. Height 200 to 280; 280 with eight file rows is the most page two holds. At most ten boxes; inputs left, the change in the middle with class new, outcomes right, class bad for a destructive outcome. Budget about 6.2 units per character of sans text and 6.8 of mono, plus 12 of padding on each side, so every line fits its box. -->
+    <!-- viewBox 688 wide, so one unit is one CSS pixel and 8.5pt text stays 8.5pt. Height 200 to 280; 280 with eight file rows is the most page three holds. At most ten boxes; inputs left, the change in the middle with class new, outcomes right, class bad for a destructive outcome. Budget about 6.2 units per character of sans text and 6.8 of mono, plus 12 of padding on each side, so every line fits its box. -->
     <svg viewBox="0 0 688 240" role="img" aria-label="<!-- one line describing the diagram -->">
       <defs><marker id="head" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" class="head"/></marker></defs>
       <rect x="8" y="90" width="156" height="60" rx="4" class="box"/>
@@ -313,7 +377,7 @@
   <div class="pair">
     <section>
       <h2>Review <span class="aside"><!-- rounds and level, for example 2 rounds at medium --></span></h2>
-      <!-- flex values are the counts. Classes: s-fixed, s-declined, s-follow (moved to the follow-up list), s-open (still open), s-unknown (no recorded outcome). An unreviewed PR keeps one s-open segment and says so. -->
+      <!-- flex values are the counts. Classes: s-fixed, s-declined (closed with a reason, also listed under gaps on page two), s-follow (a real breakage outside the feature, reported to the person), s-open (still open), s-unknown (no recorded outcome). An unreviewed PR keeps one s-open segment and says so. -->
       <div class="stack" role="img" aria-label="<!-- n findings: counts per outcome -->">
         <span class="s-fixed" style="flex:0"></span>
       </div>
@@ -335,12 +399,12 @@
   <section>
     <h2>What comes next</h2>
     <ol class="next">
-      <!-- At most three: the follow-ups, the next PR, what the person owes. Owner chip: you (class owner you), next PR, follow-up. -->
+      <!-- At most three: what the person owes (the merge), the next step (install, release), and a follow-up only for a real breakage. Owner chip: you (class owner you), next step, follow-up. -->
       <li><span><!-- step --></span><span class="owner"><!-- owner --></span></li>
     </ol>
   </section>
 
-  <footer class="foot"><span><!-- project -->, <span class="prn"><!-- n --></span></span><span>page 2 of 2</span></footer>
+  <footer class="foot"><span><!-- project -->, <span class="prn"><!-- n --></span></span><span>page 3 of 3</span></footer>
 </section>
 
 </body>
