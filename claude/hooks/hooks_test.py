@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,26 @@ from _common import atomic_write_text, expand_path, file_lock, nudge_disabled, n
 HOOK_DIR = Path(__file__).resolve().parent
 
 
+def parse_time_scale(value):
+    """HARNESS_TEST_TIME_SCALE only relaxes limits, so values that are below 1.0 or cannot be parsed as finite numbers fall back to 1.0."""
+    try:
+        scale = float(value)
+    except (TypeError, ValueError):
+        return 1.0
+    return scale if math.isfinite(scale) and scale >= 1.0 else 1.0
+
+
+TEST_TIME_SCALE = parse_time_scale(os.environ.get("HARNESS_TEST_TIME_SCALE"))
+
+
+def scaled(seconds):
+    return seconds * TEST_TIME_SCALE
+
+
+def bundle_child_time_scale():
+    return TEST_TIME_SCALE * 3
+
+
 def repository_root():
     candidate = HOOK_DIR.parent.parent
     if (candidate / "install.py").is_file():
@@ -33,6 +54,49 @@ def repository_root():
     if (candidate / "install.py").is_file():
         return candidate.resolve()
     raise RuntimeError("cannot locate repository root")
+
+
+def native_shell(name):
+    if os.name != "nt":
+        return shutil.which(name)
+
+    launcher_dirs = ("system32", "sysnative", "windowsapps")
+
+    def find_on_path(executable, skip_launchers=False):
+        for directory in os.environ.get("PATH", os.defpath).split(os.pathsep):
+            if not directory:
+                continue
+            directory = os.path.abspath(directory)
+            normalized_dir = os.path.normcase(directory)
+            if sys.version_info >= (3, 12):
+                candidate = shutil.which(os.path.join(directory, executable))
+            else:
+                # Older Python applies PATHEXT only to bare names. Putting the current directory last keeps it from being prepended.
+                candidate = shutil.which(executable, path=directory + os.pathsep + os.curdir)
+            if not candidate or os.path.normcase(os.path.abspath(os.path.dirname(candidate))) != normalized_dir:
+                continue
+            if skip_launchers and any(part.lower() in launcher_dirs for part in Path(candidate).parts):
+                continue
+            return candidate
+        return None
+
+    shell = find_on_path(name, skip_launchers=True)
+    if shell:
+        return shell
+    git = find_on_path("git")
+    if not git:
+        return None
+    git_dir = Path(git).absolute().parent
+    if git_dir.name.lower() not in ("cmd", "bin") or any(part.lower() in launcher_dirs for part in git_dir.parts):
+        return None
+    root = git_dir.parent
+    if git_dir.name.lower() == "bin" and root.name.lower() == "mingw64":
+        root = root.parent
+    for directory in (root / "bin", root / "usr" / "bin"):
+        candidate = directory / (name + ".exe")
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 REPO = repository_root()
@@ -58,6 +122,22 @@ class SkillImplementerTests(unittest.TestCase):
         for expected in ("codex_first", "SendMessage", "Delegating to a Sonnet agent", "--sandbox workspace-write"):
             with self.subTest(expected=expected):
                 self.assertIn(expected, text)
+
+
+class TestTimeScaleTests(unittest.TestCase):
+    def test_default(self):
+        self.assertEqual(parse_time_scale(None), 1.0)
+
+    def test_valid_value(self):
+        self.assertEqual(parse_time_scale("2.5"), 2.5)
+
+    def test_value_below_one(self):
+        self.assertEqual(parse_time_scale("0.5"), 1.0)
+
+    def test_invalid_value(self):
+        for value in ("invalid", "nan", "inf"):
+            with self.subTest(value=value):
+                self.assertEqual(parse_time_scale(value), 1.0)
 
 
 class AtomicWriteTextTests(unittest.TestCase):
@@ -494,13 +574,14 @@ class HookCase(unittest.TestCase):
             encoding="utf-8",
             errors="replace",
             env=environment,
-            timeout=5,
+            timeout=scaled(5),
             check=False,
         )
         elapsed = time.perf_counter() - started
         print(f"TIMING {name} {elapsed:.3f}s", flush=True)
-        # The ceiling is a regression guard sized for parallel suites, solo runs measure about 1.2 s.
-        self.assertLess(elapsed, limit, f"{name} took {elapsed:.3f}s")
+        # The regression limit is multiplied by HARNESS_TEST_TIME_SCALE.
+        applied_limit = scaled(limit)
+        self.assertLess(elapsed, applied_limit, f"{name} took {elapsed:.3f}s, limit {applied_limit:.3f}s")
         return completed
 
 
@@ -752,7 +833,7 @@ class DestructiveGuardTests(HookCase):
     def git(self, *arguments, cwd=None):
         result = subprocess.run(
             ["git", "-C", str(cwd or self.base), *arguments],
-            capture_output=True, text=True, timeout=10, check=False,
+            capture_output=True, text=True, timeout=scaled(10), check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
@@ -2868,7 +2949,7 @@ class TurnProgressTests(HookCase):
         return subprocess.run(
             [sys.executable, str(HOOK_DIR / "turn_progress.py"), "set", *args],
             env={**os.environ, "CLAUDE_HOOKS_HOME": str(self.home)},
-            capture_output=True, text=True, encoding="utf-8", check=False, timeout=5,
+            capture_output=True, text=True, encoding="utf-8", check=False, timeout=scaled(5),
         )
 
     def set_progress(self, *args):
@@ -3530,10 +3611,97 @@ class TurnProgressTests(HookCase):
             self.assertTrue((self.progress / filename).exists())
 
 
-@unittest.skipUnless(
-    shutil.which("bash") and not any(part.lower() in ("system32", "windowsapps") for part in Path(shutil.which("bash")).parts),
-    "status line requires a native Bash on PATH, not a WSL launcher",
-)
+class NativeShellTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        if os.name == "nt":
+            pathext = mock.patch.dict(os.environ, PATHEXT=".exe")
+            pathext.start()
+            self.addCleanup(pathext.stop)
+
+    def make_executable(self, directory, name="bash"):
+        path = self.base / directory / (name + ".exe" if os.name == "nt" else name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+        if os.name != "nt":
+            path.chmod(0o755)
+        return path
+
+    def test_prefers_first_path_match(self):
+        first = self.make_executable("first")
+        second = self.make_executable("second")
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join(map(str, (first.parent, second.parent)))):
+            self.assertEqual(native_shell("bash"), str(first))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows WSL launcher paths")
+    def test_skips_launchers_for_later_path_match(self):
+        native = self.make_executable("native")
+        for directory in ("System32", "sYsNaTiVe", "wInDoWsApPs"):
+            with self.subTest(directory=directory):
+                launcher = self.make_executable(directory)
+                with mock.patch.dict(os.environ, PATH=os.pathsep.join(map(str, (launcher.parent, native.parent)))):
+                    self.assertEqual(native_shell("bash"), str(native))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows WSL launcher paths")
+    def test_returns_none_with_only_launchers_and_no_git(self):
+        directories = [str(self.make_executable(directory).parent) for directory in ("System32", "Sysnative", "WindowsApps")]
+        which = shutil.which
+        with (
+            mock.patch.dict(os.environ, PATH=os.pathsep.join(directories)),
+            mock.patch.object(shutil, "which", side_effect=lambda name, **kwargs: None if os.path.basename(name) == "git" else which(name, **kwargs)),
+        ):
+            self.assertIsNone(native_shell("bash"))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows executable search rules")
+    def test_ignores_shell_in_current_directory(self):
+        current = self.make_executable("current")
+        native = self.make_executable("native")
+        empty = self.base / "empty"
+        empty.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(current.parent)
+        which = shutil.which
+        with mock.patch.dict(os.environ, PATH=os.pathsep.join((str(empty), str(native.parent)))):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            self.assertEqual(native_shell("bash"), str(native))
+            os.environ["PATH"] = str(current.parent)
+            self.assertEqual(native_shell("bash"), str(current))
+            with mock.patch.object(shutil, "which", side_effect=lambda name, **kwargs: None if os.path.basename(name) == "git" else which(name, **kwargs)):
+                os.environ["PATH"] = str(empty)
+                self.assertIsNone(native_shell("bash"))
+                os.environ["PATH"] = os.pathsep + str(empty)
+                self.assertIsNone(native_shell("bash"))
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows executable search rules")
+    def test_ignores_git_in_current_directory(self):
+        current = self.make_executable("bin", "git").parent
+        self.make_executable("bin", "sh")
+        empty = self.base / "empty"
+        empty.mkdir()
+        self.addCleanup(os.chdir, Path.cwd())
+        os.chdir(current)
+        with mock.patch.dict(os.environ, PATH=str(empty)):
+            os.environ.pop("NoDefaultCurrentDirectoryInExePath", None)
+            self.assertIsNone(native_shell("sh"))
+
+    @unittest.skipUnless(os.name == "nt", "requires Git for Windows paths")
+    def test_falls_back_to_git_shells(self):
+        for layout, git_dir in (("cmd", "cmd"), ("mingw64", "mingw64/bin"), ("bin", "bin")):
+            with self.subTest(layout=layout):
+                git = self.make_executable(f"{layout}/{git_dir}", "git")
+                usr_bin = f"{layout}/usr/bin"
+                bash = self.make_executable(usr_bin)
+                sh = self.make_executable(usr_bin, "sh")
+                if layout != "bin":
+                    bash = self.make_executable(f"{layout}/bin")
+                with mock.patch.dict(os.environ, PATH=str(git.parent)):
+                    self.assertEqual(native_shell("bash"), str(bash))
+                    self.assertEqual(native_shell("sh"), str(sh))
+
+
+@unittest.skipUnless(native_shell("bash"), "status line requires a native Bash on PATH, not a WSL launcher")
 class ProgressStatusLineTests(unittest.TestCase):
     payload = {
         "session_id": "progress-test", "current_dir": "/demo/project", "model": {"display_name": "Claude"},
@@ -3563,10 +3731,13 @@ class ProgressStatusLineTests(unittest.TestCase):
             atomic_write_text(self.progress / "progress-test.env", "".join(f"{key}={value}\n" for key, value in fields.items()))
         env = {**os.environ, "HOME": self.home.as_posix(), "CLAUDE_HOOKS_HOME": self.home.as_posix()}
         env.pop("STATUSLINE_DEBUG", None)
+        shell = native_shell("bash")
+        if os.name == "nt":
+            env["PATH"] = os.path.dirname(shell) + os.pathsep + env.get("PATH", "")
         result = subprocess.run(
-            [shutil.which("bash"), (REPO / "claude" / "statusline-command.sh").as_posix()],
+            [shell, (REPO / "claude" / "statusline-command.sh").as_posix()],
             cwd=self.home, env=env, input=json.dumps(self.payload).encode("utf-8"),
-            capture_output=True, check=False, timeout=10,
+            capture_output=True, check=False, timeout=scaled(10),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, b"")
@@ -4269,7 +4440,7 @@ class InstallerTests(unittest.TestCase):
 
     def gh_config(self, home, key, cwd=None):
         environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), HOME=str(home))
-        return subprocess.run(["git", "config", "--get-all", key], cwd=cwd or home, env=environment, capture_output=True, text=True, timeout=10)
+        return subprocess.run(["git", "config", "--get-all", key], cwd=cwd or home, env=environment, capture_output=True, text=True, timeout=scaled(10))
 
     def test_gh_credentials_block_and_fragments(self):
         with self.gh_credentials_fixture() as (module, installer, home):
@@ -4470,6 +4641,159 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(text.count(sentence), 1)
             self.assertLess(text.index("3. Long prompts"), text.index(sentence))
             self.assertLess(text.index(sentence), text.index("4. Follow-ups"))
+
+    def stale_remote_skill_fixture(self, name):
+        home = self.new_home(name + "-home")
+        copied = self.copy_repo_without_local_machine_files(name + "-repo")
+        machine_path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(machine_path)
+        machine["remote"] = {"alpha": {"ssh": "alpha"}, "beta": {"ssh": "beta"}}
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        return home, copied, machine_path, machine
+
+    def test_stale_remote_skill_removed_and_quiet_on_retry(self):
+        home, copied, machine_path, machine = self.stale_remote_skill_fixture("remote-removal")
+        skills = home / ".claude" / "skills"
+        retired = skills / "alpha"
+        active = skills / "beta" / "SKILL.md"
+        self.assertTrue((retired / "SKILL.md").is_file())
+        original = active.read_bytes()
+        del machine["remote"]["alpha"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn(f"ACTION  {retired}  (removed)", result.stdout.splitlines())
+        self.assertFalse(retired.exists())
+        self.assertEqual(active.read_bytes(), original)
+
+        repeated = self.run_install(home, copied)
+        self.assertEqual(repeated.returncode, 0, repeated.stderr or repeated.stdout)
+        self.assertNotIn(str(retired), repeated.stdout)
+
+    def test_stale_remote_skill_dry_run_reports_removal(self):
+        home, copied, machine_path, machine = self.stale_remote_skill_fixture("remote-dry-run")
+        retired = home / ".claude" / "skills" / "alpha"
+        skill = retired / "SKILL.md"
+        original = skill.read_bytes()
+        del machine["remote"]["alpha"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+
+        result = self.run_install(home, copied, ["--dry-run"])
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertIn(f"ACTION  {retired}  (would remove)", result.stdout.splitlines())
+        self.assertEqual(skill.read_bytes(), original)
+
+    def test_stale_remote_skill_cleanup_keeps_extra_files_and_unmarked_skills(self):
+        home, copied, machine_path, machine = self.stale_remote_skill_fixture("remote-extra-files")
+        skills = home / ".claude" / "skills"
+        retired = skills / "alpha"
+        kept = skills / "beta"
+        extra = kept / "notes.txt"
+        extra.write_bytes(b"fixture notes\n")
+        original = (kept / "SKILL.md").read_bytes()
+        manual = skills / "manual" / "SKILL.md"
+        manual.parent.mkdir()
+        manual.write_bytes(b"fixture skill\n")
+        del machine["remote"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse(retired.exists())
+        self.assertEqual((kept / "SKILL.md").read_bytes(), original)
+        self.assertEqual(extra.read_bytes(), b"fixture notes\n")
+        self.assertEqual(manual.read_bytes(), b"fixture skill\n")
+        self.assertEqual(
+            [line for line in result.stdout.splitlines() if str(kept) in line],
+            [f"ACTION  {kept}  (skipped (extra files; remove them by hand to retire this remote skill))"],
+        )
+        self.assertNotIn(str(manual.parent), result.stdout)
+
+    def test_stale_remote_skill_keeps_quoted_marker_and_renamed_copy(self):
+        home, copied, machine_path, machine = self.stale_remote_skill_fixture("remote-unowned")
+        skills = home / ".claude" / "skills"
+        generated = (skills / "alpha" / "SKILL.md").read_text(encoding="utf-8")
+        marker = next(line for line in generated.splitlines() if line.startswith("Written by install.py"))
+        unowned = {
+            "manual": f"---\nname: gamma\n---\n{marker.replace('remote.alpha', 'remote.manual')}\n",
+            "renamed": generated,
+            "quoted": f"---\nname: quoted\n---\n> {marker.replace('remote.alpha', 'remote.quoted')}\n",
+        }
+        for name, content in unowned.items():
+            skill = skills / name / "SKILL.md"
+            skill.parent.mkdir()
+            skill.write_text(content, encoding="utf-8")
+        del machine["remote"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse((skills / "alpha").exists())
+        for name, content in unowned.items():
+            with self.subTest(name=name):
+                self.assertEqual((skills / name / "SKILL.md").read_text(encoding="utf-8"), content)
+                self.assertNotIn(str(skills / name), result.stdout)
+
+    def test_stale_remote_skill_keeps_repository_skill(self):
+        home, copied, machine_path, machine = self.stale_remote_skill_fixture("remote-repo-skill")
+        folder = home / ".claude" / "skills" / "alpha"
+        source = copied / "claude" / "skills" / "alpha"
+        shutil.copytree(folder, source)
+        del machine["remote"]["alpha"]
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual((folder / "SKILL.md").read_bytes(), (source / "SKILL.md").read_bytes())
+        self.assertEqual([line for line in result.stdout.splitlines() if str(folder) in line], [f"ACTION  {folder}  (unchanged)"])
+
+    def test_stale_remote_skill_reports_unreadable_folder(self):
+        with self.gh_credentials_fixture() as (module, installer, home):
+            with contextlib.redirect_stdout(io.StringIO()):
+                module.install_remote_skills(installer, {"remote": {"alpha": {}}}, REPO)
+            folder = home / ".claude" / "skills" / "alpha"
+            original = (folder / "SKILL.md").read_bytes()
+            for method in ("resolve", "iterdir"):
+                real_method = getattr(Path, method)
+
+                def unreadable(path, *args, **kwargs):
+                    if path == folder:
+                        raise OSError("fixture folder error")
+                    return real_method(path, *args, **kwargs)
+
+                with self.subTest(method=method):
+                    with mock.patch.object(Path, method, unreadable), contextlib.redirect_stdout(io.StringIO()) as output:
+                        module.install_remote_skills(installer, {}, REPO)
+                    self.assertEqual(output.getvalue().splitlines(), [f"ACTION  {folder}  (skipped (unreadable: fixture folder error))"])
+                    self.assertEqual((folder / "SKILL.md").read_bytes(), original)
+
+    def test_stale_remote_skill_reports_linked_folder(self):
+        with self.gh_credentials_fixture() as (module, installer, home):
+            target = home / "linked-target"
+            target.mkdir()
+            folder = home / ".claude" / "skills" / "alpha"
+            folder.parent.mkdir(parents=True)
+            try:
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(target), str(folder))
+                else:
+                    folder.symlink_to(target, target_is_directory=True)
+            except (AttributeError, ImportError, OSError) as exc:
+                self.skipTest(f"linked folder creation unavailable: {exc}")
+            skill = target / "SKILL.md"
+            content = f"---\nname: alpha\n---\n{module.remote_skill_marker_line('alpha')}\n"
+            skill.write_text(content, encoding="utf-8")
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                module.install_remote_skills(installer, {}, REPO)
+            self.assertEqual(output.getvalue().splitlines(), [f"ACTION  {folder}  (skipped (not a plain folder))"])
+            self.assertEqual(folder.resolve(), target)
+            self.assertEqual(skill.read_text(encoding="utf-8"), content)
 
     @classmethod
     def setUpClass(cls):
@@ -7154,9 +7478,11 @@ class InstallerTests(unittest.TestCase):
         result = self.run_bundle(copied, bundle)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         home = self.new_home("bundle-hook-tests-home")
+        child_scale = bundle_child_time_scale()
         environment = os.environ.copy()
         environment["HARNESS_REPO"] = str(bundle)
         environment["HARNESS_BUNDLE_TEST_CHILD"] = "1"
+        environment["HARNESS_TEST_TIME_SCALE"] = str(child_scale)
         environment["HOME"] = str(home)
         completed = subprocess.run(
             [sys.executable, str(bundle / "claude" / "hooks" / "hooks_test.py")],
@@ -7166,7 +7492,7 @@ class InstallerTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=600,
+            timeout=600 * child_scale,
             check=False,
         )
         output = completed.stdout + completed.stderr
@@ -7687,15 +8013,17 @@ class InstallerTests(unittest.TestCase):
         for relative in ("tools/masterplan.py", "tools/audit", "tools/harvest.py", "claude/skills/harvest"):
             self.assertFalse((unpacked / relative).exists(), relative)
         self.assertEqual(list((unpacked / "machines").glob("*.json")), [unpacked / "machines" / f"{TEST_MACHINE}.json"])
+        child_scale = bundle_child_time_scale()
         environment = os.environ.copy()
         environment.pop("HARNESS_TEST_MACHINE", None)
         environment["HARNESS_REPO"] = str(unpacked)
         environment["HARNESS_BUNDLE_TEST_CHILD"] = "1"
+        environment["HARNESS_TEST_TIME_SCALE"] = str(child_scale)
         environment["HOME"] = str(home)
         completed = subprocess.run(
             [sys.executable, str(unpacked / "claude" / "hooks" / "hooks_test.py")],
             cwd=unpacked, env=environment, capture_output=True, text=True,
-            encoding="utf-8", errors="replace", timeout=600, check=False,
+            encoding="utf-8", errors="replace", timeout=600 * child_scale, check=False,
         )
         output = completed.stdout + completed.stderr
         self.assertEqual(completed.returncode, 0, output)
@@ -9293,7 +9621,7 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(destination.read_bytes(), (copied / "claude/skills/daily/SKILL.md").read_bytes())
         tested = subprocess.run(
             [sys.executable, str(target / "tools/daily_collect_test.py")], cwd=target,
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=scaled(120), check=False,
         )
         self.assertEqual(tested.returncode, 0, tested.stderr or tested.stdout)
 
@@ -10144,10 +10472,7 @@ class ProxyInstallerTests(unittest.TestCase):
                 if marker in line:
                     self.assertNotIn(token, line.split(marker, 1)[1])
 
-    @unittest.skipUnless(
-        shutil.which("sh") and not any(part.lower() in ("system32", "windowsapps") for part in Path(shutil.which("sh")).parts),
-        "requires a native POSIX sh on PATH, not a WSL launcher",
-    )
+    @unittest.skipUnless(native_shell("sh"), "requires a native POSIX sh on PATH, not a WSL launcher")
     def test_codex_shell_launcher_argument_placement(self):
         self.machine["os"] = "linux"
         binary = self.home / "real codex"
@@ -10156,6 +10481,16 @@ class ProxyInstallerTests(unittest.TestCase):
         binary.write_text('#!/bin/sh\nprintf \'%s\\n\' "$@"\n', encoding="utf-8", newline="\n")
         binary.chmod(0o755)
         environment = self._probe_environment("curl", "#!/bin/sh\nexit 0\n")
+        shell = native_shell("sh")
+        launcher = (self.home / ".claude/local/bin/codex").as_posix()
+        command = [shell, launcher]
+        if os.name == "nt":
+            # Keep the probe first and supply the POSIX tools when sh starts directly on Windows.
+            probe_dir = environment["PATH"].split(os.pathsep, 1)[0]
+            command = [
+                shell, "-c", 'probe_dir=$(cd "$1" && pwd) || exit; export PATH="$probe_dir:/usr/bin:$PATH"; shift; exec /bin/sh "$@"',
+                "sh", probe_dir, launcher,
+            ]
         overrides = []
         for value in self.module.codex_proxy_overrides("http://127.0.0.1:8317"):
             overrides.extend(["-c", value])
@@ -10179,8 +10514,8 @@ class ProxyInstallerTests(unittest.TestCase):
         ):
             with self.subTest(arguments=arguments):
                 result = subprocess.run(
-                    [shutil.which("sh"), (self.home / ".claude/local/bin/codex").as_posix(), *arguments],
-                    env=environment, capture_output=True, text=True, timeout=10,
+                    [*command, *arguments],
+                    env=environment, capture_output=True, text=True, timeout=scaled(10),
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertIn("codex via the proxy pool", result.stderr)
@@ -10259,7 +10594,7 @@ echo %CLIPROXY_API_KEY%
             with self.subTest(arguments=arguments):
                 result = subprocess.run(
                     f'cmd.exe /d /c ""{launcher}" {arguments}"',
-                    env=environment, capture_output=True, text=True, timeout=15,
+                    env=environment, capture_output=True, text=True, timeout=scaled(15),
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("codex via the proxy pool", result.stderr)
@@ -10282,7 +10617,7 @@ echo %CLIPROXY_API_KEY%
         launcher = self.home / ".claude/local/bin/claude.cmd"
         result = subprocess.run(
             f'cmd.exe /d /c ""{launcher}""',
-            env=environment, capture_output=True, text=True, timeout=15,
+            env=environment, capture_output=True, text=True, timeout=scaled(15),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("claude via the proxy pool", result.stderr)
@@ -10417,7 +10752,7 @@ class CommitMsgGuardTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=scaled(5),
             check=False,
         )
 
@@ -10511,7 +10846,7 @@ class GhCredentialHelperTests(unittest.TestCase):
             request += f"username={username}\n"
         return subprocess.run(
             [sys.executable, "-I", str(HOOK_DIR / "gh_credential_helper.py"), operation],
-            input=request + "\n", env=self.environment, capture_output=True, text=True, timeout=10,
+            input=request + "\n", env=self.environment, capture_output=True, text=True, timeout=scaled(10),
         )
 
     def calls(self):
@@ -10532,7 +10867,7 @@ class GhCredentialHelperTests(unittest.TestCase):
         environment = {key: value for key, value in self.environment.items() if not key.startswith("GIT_CONFIG")}
         environment.update(HOME=str(home), GIT_CONFIG_SYSTEM=str(system_config), GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), GIT_TERMINAL_PROMPT="0")
         environment["PATH"] += os.pathsep + os.environ.get("PATH", "")
-        result = subprocess.run([shutil.which("git"), "credential", "fill"], cwd=home, input="protocol=https\nhost=github.com\n\n", env=environment, capture_output=True, text=True, timeout=10)
+        result = subprocess.run([shutil.which("git"), "credential", "fill"], cwd=home, input="protocol=https\nhost=github.com\n\n", env=environment, capture_output=True, text=True, timeout=scaled(10))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("username=known\npassword=TEST_TOKEN_PLACEHOLDER\n", result.stdout)
         self.assertEqual(self.calls(), [["auth", "token", "--user", "known", "--hostname", "github.com"]])
@@ -10618,7 +10953,7 @@ class GitHooksInstallTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=scaled(5),
             check=False,
         )
 
@@ -10692,7 +11027,7 @@ class CheckWritingTests(unittest.TestCase):
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=5,
+            timeout=scaled(5),
             check=False,
         )
 
@@ -10744,7 +11079,7 @@ class CheckWritingTests(unittest.TestCase):
                     [sys.executable, str(REPO / "tools" / "check_writing.py"),
                      "-" * 2 + "rules", "hard-wrap", str(path)],
                     capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=5, check=False,
+                    timeout=scaled(5), check=False,
                 )
                 expected = [f"{int(bool(body))} findings in 1 files"]
                 if body:
@@ -11144,7 +11479,7 @@ class HardWrapTests(unittest.TestCase):
         return path, subprocess.run(
             [sys.executable, str(Path(self.check_writing.__file__)), "--rules", "hard-wrap", str(path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=5, check=False,
+            timeout=scaled(5), check=False,
         )
 
     def test_cli_reports_one_finding(self):

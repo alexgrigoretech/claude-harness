@@ -926,17 +926,36 @@ def proxy_launcher_conflicts(machine, home):
 REMOTE_SKILL_MARKER = "Written by install.py from the machine's remote block"
 
 
+def is_remote_skill(path):
+    try:
+        return path.is_file() and REMOTE_SKILL_MARKER.encode("utf-8") in path.read_bytes()
+    except OSError:
+        return False
+
+
+def remote_skill_marker_line(name):
+    return f"{REMOTE_SKILL_MARKER}. Edit `remote.{name}` in the machine's local json and run install.py again; never edit this file."
+
+
+def is_generated_remote_skill(path):
+    try:
+        if not path.is_file():
+            return False
+        lines = path.read_text(encoding="utf-8").split("\n")
+        frontmatter_end = lines.index("---", 1)
+    except (OSError, ValueError):
+        return False
+    name = path.parent.name
+    fields = (line.partition(":") for line in lines[1:frontmatter_end])
+    names = [value.strip() for key, _, value in fields if key.rstrip() == "name"]
+    return lines[0] == "---" and names == [name] and remote_skill_marker_line(name) in lines[frontmatter_end + 1:]
+
+
 def remote_skill_conflicts(machine, home):
     conflicts = []
     for name in machine.get("remote", {}):
         path = Path(home) / ".claude" / "skills" / name / "SKILL.md"
-        if not os.path.lexists(path):
-            continue
-        try:
-            managed = REMOTE_SKILL_MARKER.encode("utf-8") in path.read_bytes()
-        except OSError:
-            managed = False
-        if not managed:
+        if os.path.lexists(path) and not is_remote_skill(path):
             conflicts.append(path)
     return conflicts
 
@@ -951,9 +970,11 @@ def check_remote_skills(machine, home, repo, pack_skills=()):
         raise ValueError(f"{conflicts[0]} exists and was not written by install.py (choose another remote name or move that file)")
 
 
-def install_remote_skills(installer, machine, repo):
+def install_remote_skills(installer, machine, repo, pack_skills=()):
+    skills = installer.home / ".claude" / "skills"
+    remote = machine.get("remote", {})
     tool = shlex.quote((installer.repo / "tools" / "remote_prompt.py").resolve().as_posix())
-    for name in machine.get("remote", {}):
+    for name in remote:
         description = f'Run a prompt on the {name} machine through claude -p over ssh (or locally when this is that machine). Use when the user types /{name} followed by a prompt, "ask {name} to", "run on {name}", "on {name}:", or wants a goal executed on {name}.'
         content = f'''---
 name: {name}
@@ -962,7 +983,7 @@ description: {json.dumps(description)}
 
 # /{name}
 
-{REMOTE_SKILL_MARKER}. Edit `remote.{name}` in the machine's local json and run install.py again; never edit this file.
+{remote_skill_marker_line(name)}
 
 The argument is the prompt to run on `{name}`; it may start with a slash command such as `/auto <goal>`, which the remote session expands itself. Steps:
 
@@ -976,7 +997,30 @@ An ssh entry must point at a machine whose login shell is POSIX; a Windows host 
 
 Never put the prompt on the command line; always use the prompt file. Never run two detached runs on the same machine at once without the user asking.
 '''
-        installer.write_bytes(installer.home / ".claude" / "skills" / name / "SKILL.md", content.encode("utf-8"))
+        installer.write_bytes(skills / name / "SKILL.md", content.encode("utf-8"))
+
+    base_skills = Path(repo) / "claude" / "skills"
+    active_names = {name.casefold() for name in remote}
+    active_names.update(name.casefold() for name in pack_skills)
+    if base_skills.is_dir():
+        active_names.update(path.name.casefold() for path in base_skills.iterdir() if path.is_dir())
+    for path in sorted(skills.glob("*/SKILL.md")):
+        folder = path.parent
+        if folder.name.casefold() in active_names or not is_generated_remote_skill(path):
+            continue
+        try:
+            expected_folder = skills.resolve() / folder.name
+            if folder.is_symlink() or folder.resolve(strict=True).parts != expected_folder.parts or path.is_symlink():
+                installer.action(folder, "skipped (not a plain folder)")
+                continue
+            extra_files = any(child != path for child in folder.iterdir())
+        except OSError as exc:
+            installer.action(folder, f"skipped (unreadable: {exc})")
+            continue
+        if extra_files:
+            installer.action(folder, "skipped (extra files; remove them by hand to retire this remote skill)")
+            continue
+        installer.remove(folder)
 
 
 CODEX_PROXY_OVERRIDES = (
@@ -2484,7 +2528,7 @@ def install(options):
             )
     install_pack_skills(installer, pack_skills)
     install_gh_credentials(installer, machine)
-    install_remote_skills(installer, machine, options["repo"])
+    install_remote_skills(installer, machine, options["repo"], pack_skills)
     agents = options["repo"] / "claude" / "agents"
     if agents.is_dir():
         for source in sorted(agents.glob("*.md")):
