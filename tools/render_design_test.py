@@ -68,6 +68,91 @@ class RenderDesignTest(unittest.TestCase):
         self.assertEqual(result.returncode, 2)
         self.assertIn("--pdf cannot be combined with --selector", result.stderr)
 
+    def test_pdf_format_rejects_unlisted_values(self):
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+            render_design.parse_args(["sample.html", "--pdf-format", "Legal"])
+        self.assertEqual(error.exception.code, 2)
+
+    def test_wait_and_script_order_and_output_replacement(self):
+        for mode in ("pdf", "page", "element"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as folder:
+                output = Path(folder).resolve()
+                script = output / "prepare.js"
+                code = '() => localStorage.setItem("ready", "yes")'
+                script.write_text(code, encoding="utf-8")
+                pdf = mode == "pdf"
+                destination = output / ("render.pdf" if pdf else "render-390.png")
+                destination.write_bytes(b"previous")
+                factory = mock.MagicMock()
+                browser = factory.return_value.__enter__.return_value.chromium.launch.return_value
+                page = browser.new_page.return_value
+                options = ["--pdf", "--pdf-format", "Letter"] if pdf else ["--widths", "390"]
+                if mode == "element":
+                    options.extend(["--selector", "h1"])
+                    locator = page.locator.return_value
+                    locator.count.return_value = 1
+                    capture = locator.first.screenshot
+                else:
+                    capture = page.pdf if pdf else page.screenshot
+
+                def write(path, **kwargs):
+                    self.assertEqual(Path(path), destination)
+                    self.assertFalse(destination.exists())
+                    destination.write_bytes(b"new")
+
+                capture.side_effect = write
+                module = mock.Mock(sync_playwright=factory)
+                with mock.patch.dict(sys.modules, {"playwright.sync_api": module}), contextlib.redirect_stdout(io.StringIO()) as stdout:
+                    result = render_design.main(["https://example.test/page", "--out", folder, "--name", "render",
+                                                 "--wait-for", "#ready", "--script", str(script), "--wait", "15",
+                                                 "--timeout", "1200", *options])
+                self.assertEqual(result, 0)
+                self.assertEqual(destination.read_bytes(), b"new")
+                self.assertEqual(stdout.getvalue(), str(destination) + "\n")
+                self.assertEqual(page.method_calls[:4], [
+                    mock.call.goto("https://example.test/page", wait_until="networkidle", timeout=1200),
+                    mock.call.wait_for_selector("#ready", state="visible", timeout=1200),
+                    mock.call.evaluate(code),
+                    mock.call.wait_for_timeout(15),
+                ])
+                if pdf:
+                    capture.assert_called_once_with(path=str(destination), format="Letter", print_background=True,
+                                                    prefer_css_page_size=True)
+                elif mode == "page":
+                    capture.assert_called_once_with(path=str(destination), full_page=True)
+                else:
+                    capture.assert_called_once_with(path=str(destination))
+
+    def test_wait_for_selector_timeout(self):
+        for options in ([], ["--pdf"]):
+            with self.subTest(options=options), tempfile.TemporaryDirectory() as folder:
+                factory = mock.MagicMock()
+                browser = factory.return_value.__enter__.return_value.chromium.launch.return_value
+                page = browser.new_page.return_value
+                page.wait_for_selector.side_effect = TimeoutError
+                module = mock.Mock(sync_playwright=factory, TimeoutError=TimeoutError)
+                with mock.patch.dict(sys.modules, {"playwright.sync_api": module}), \
+                        contextlib.redirect_stderr(io.StringIO()) as error, contextlib.redirect_stdout(io.StringIO()) as output:
+                    result = render_design.main(["https://example.test", "--out", folder, "--wait-for", "#missing", *options])
+                self.assertEqual(result, 1)
+                self.assertEqual(error.getvalue(), "render_design: selector did not appear: #missing\n")
+                self.assertEqual(output.getvalue(), "")
+                page.wait_for_timeout.assert_not_called()
+                page.pdf.assert_not_called()
+                page.screenshot.assert_not_called()
+                page.close.assert_called_once_with()
+                browser.close.assert_called_once_with()
+
+    def test_missing_script_exits_before_browser_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            missing = Path(folder) / "missing.js"
+            module = mock.Mock()
+            with mock.patch.dict(sys.modules, {"playwright.sync_api": module}), contextlib.redirect_stderr(io.StringIO()) as error:
+                result = render_design.main(["https://example.test", "--out", folder, "--script", str(missing)])
+            self.assertEqual(result, 1)
+            self.assertEqual(error.getvalue(), f"render_design: no such script: {missing}\n")
+            module.sync_playwright.assert_not_called()
+
     def test_pdf_options_and_single_page(self):
         with tempfile.TemporaryDirectory() as folder:
             factory = mock.MagicMock()

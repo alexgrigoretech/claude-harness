@@ -1,4 +1,7 @@
 import contextlib
+import datetime
+import json
+import math
 import os
 import platform
 import re
@@ -7,7 +10,7 @@ import time
 from glob import glob
 from pathlib import Path
 
-from _common import emit_context, file_lock, hooks_home, load_machine, normalize_session_id, nudge_stamp, read_payload
+from _common import atomic_write_text, emit_context, file_lock, hooks_home, load_machine, normalize_session_id, nudge_stamp, read_payload
 
 
 def reason(exc):
@@ -15,7 +18,7 @@ def reason(exc):
     return text[:160] or exc.__class__.__name__
 
 
-def git_run(cwd, arguments):
+def git_run(cwd, arguments, *, timeout=2, allow_exit_one=False):
     completed = subprocess.run(
         ["git"] + arguments,
         cwd=cwd,
@@ -23,13 +26,146 @@ def git_run(cwd, arguments):
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=2,
+        timeout=timeout,
         check=False,
     )
+    if allow_exit_one and completed.returncode == 1:
+        return None
     if completed.returncode != 0:
         message = completed.stderr.strip() or completed.stdout.strip()
         raise RuntimeError(message or f"git exited {completed.returncode}")
     return completed.stdout.strip()
+
+
+def start_update_fetch(folder):
+    if os.name == "nt":
+        detached = {"creationflags": subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP}
+    else:
+        detached = {"start_new_session": True}
+    subprocess.Popen(
+        ["git", "-C", str(folder), "fetch", "--quiet", "origin"],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        env=dict(os.environ, GIT_TERMINAL_PROMPT="0"), **detached,
+    )
+
+
+def read_update_state(path):
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(state, dict) and all(
+            key not in state or datetime.date.fromisoformat(state[key]).isoformat() == state[key]
+            for key in ("fetched", "checked", "notified")
+        ):
+            return state
+    except (OSError, TypeError, ValueError):
+        pass
+    return {}
+
+
+def describe_update(folder, installed, run_git):
+    def is_ancestor(commit, ref):
+        return run_git(["merge-base", "--is-ancestor", commit, ref], allow_exit_one=True) is not None
+
+    try:
+        upstream = run_git(["rev-parse", "--abbrev-ref", "origin/HEAD"])
+    except RuntimeError:
+        upstream = "origin/main"
+    latest = run_git(["rev-parse", "--verify", upstream])
+    installed_in_upstream = is_ancestor(installed, upstream)
+    installed_in_clone = is_ancestor(installed, "HEAD")
+    behind = int(run_git(["rev-list", "--count", f"{installed}..{upstream}"])) if installed_in_upstream else 0
+    pending = int(run_git(["rev-list", "--count", f"{installed}..HEAD"])) if installed_in_clone else 0
+    if not behind and not pending:
+        return None
+
+    branch = run_git(["rev-parse", "--abbrev-ref", "HEAD"])
+    on_upstream_branch = branch == upstream.removeprefix("origin/")
+    head_in_upstream = on_upstream_branch and is_ancestor("HEAD", upstream)
+    head = run_git(["rev-parse", "--verify", "HEAD"]) if pending and head_in_upstream else None
+    install = f'python "{folder}/install.py"'
+    ask = "Ask first; never update without the user's yes."
+    # When HEAD is contained in upstream, matching tips mean the clone already pulled the update.
+    upstream_in_clone = head == latest
+    pending_install = head is not None and (not behind or upstream_in_clone)
+    dirty = (
+        on_upstream_branch and (behind or pending_install)
+        and bool(run_git(["status", "--porcelain", "--untracked-files=no"]))
+    )
+    if pending_install and not dirty:
+        uninstalled = "commit that was never installed" if pending == 1 else "commits that were never installed"
+        notice = (f"Harness clone at {folder} has {pending} {uninstalled} "
+                  f'(installed {installed[:7]}, clone {head[:7]}). Say "update harness" to install them.')
+        return notice, f"update: {notice} If the user agrees, run: {install}. {ask}"
+
+    if not behind or upstream_in_clone:
+        return None
+    blocked = None
+    if not on_upstream_branch:
+        blocked = f"on branch {branch}"
+    elif dirty:
+        blocked = "uncommitted changes"
+    elif not head_in_upstream:
+        blocked = f"diverged from {upstream}"
+    commits = "commit" if behind == 1 else "commits"
+    if blocked:
+        notice = (f"Harness is {behind} {commits} behind {upstream}, but {folder} cannot fast-forward "
+                  f"({blocked}); update it by hand.")
+        return notice, f"update: {notice} Explain the reason; do not run git commands to force it."
+    notice = (f"Harness update available: {behind} {commits} behind {upstream} "
+              f'(installed {installed[:7]}, latest {latest[:7]}). Say "update harness" to install it.')
+    return notice, (
+        f'update: {notice} If the user agrees, run: git -C "{folder}" pull --ff-only, then {install}. {ask}'
+    )
+
+
+def update_notice(payload):
+    try:
+        seconds = float(os.environ.get("HARNESS_UPDATE_CHECK_SECONDS", "2"))
+    except ValueError:
+        seconds = 2
+    if not math.isfinite(seconds) or seconds <= 0:
+        seconds = 2
+    deadline = time.monotonic() + seconds
+
+    def run_git(arguments, *, allow_exit_one=False):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("update check timed out")
+        return git_run(folder, arguments, timeout=remaining, allow_exit_one=allow_exit_one)
+
+    try:
+        if payload.get("source") not in ("startup", "clear"):
+            return None
+        local = hooks_home() / ".claude" / "local"
+        record = json.loads((local / "installed.json").read_text(encoding="utf-8"))
+        folder = Path(record["folder"])
+        installed = record["commit"]
+        if not folder.is_absolute() or not isinstance(installed, str) or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", installed):
+            return None
+        if not (folder / ".git").is_dir():
+            return None
+        path = local / "update-check.json"
+        with file_lock(path, timeout=0):
+            today = datetime.date.today().isoformat()
+            state = read_update_state(path)
+            if state.get("fetched") != today:
+                with contextlib.suppress(OSError):
+                    start_update_fetch(folder)
+                state["fetched"] = today
+                atomic_write_text(path, json.dumps(state) + "\n")
+            if state.get("checked") == today or state.get("notified") == today:
+                return None
+            update = describe_update(folder, installed, run_git)
+            if time.monotonic() >= deadline:
+                return None
+            state["checked"] = today
+            if update is not None:
+                state["notified"] = today
+            atomic_write_text(path, json.dumps(state) + "\n")
+            return update
+    except Exception:
+        pass
+    return None
 
 
 def process_context():
@@ -260,7 +396,12 @@ def main():
         context = build_context(payload)
     except Exception as exc:
         context = f"session context: unavailable ({reason(exc)})"
-    emit_context("SessionStart", context)
+    update = update_notice(payload)
+    if update is None:
+        emit_context("SessionStart", context)
+    else:
+        notice, line = update
+        emit_context("SessionStart", context + "\n" + line, system_message=notice)
     return 0
 
 

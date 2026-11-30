@@ -1,4 +1,5 @@
 import contextlib
+import datetime
 import errno
 import hashlib
 import importlib.util
@@ -105,6 +106,16 @@ TEST_MACHINE = os.environ.get("HARNESS_TEST_MACHINE") or ("fixture" if BUNDLE_BU
     path.stem for path in (REPO / "machines").glob("*.json")
     if not path.name.endswith(".local.json")
 )[0])
+
+
+def update_git_environment(home):
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    environment.update(
+        HOME=str(home), USERPROFILE=str(home), XDG_CONFIG_HOME=str(home / ".config"),
+        CLAUDE_HOOKS_HOME=str(home), GIT_CONFIG_GLOBAL=str(home / ".gitconfig"),
+        GIT_CONFIG_NOSYSTEM="1",
+    )
+    return mock.patch.dict(os.environ, environment, clear=True)
 
 
 class SkillImplementerTests(unittest.TestCase):
@@ -583,6 +594,245 @@ class HookCase(unittest.TestCase):
         applied_limit = scaled(limit)
         self.assertLess(elapsed, applied_limit, f"{name} took {elapsed:.3f}s, limit {applied_limit:.3f}s")
         return completed
+
+
+class TempSweepTests(unittest.TestCase):
+    def setUp(self):
+        import temp_sweep
+
+        self.module = temp_sweep
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.base / "home"
+        self.root = self.base / "Temp"
+        self.root.mkdir()
+        self.enterContext(mock.patch.dict(os.environ, {
+            key: str(self.home) for key in ("CLAUDE_HOOKS_HOME", "HOME", "USERPROFILE", "XDG_CONFIG_HOME")
+        }))
+        self.stamp = self.home / ".claude" / "local" / "temp-sweep.json"
+        self.old = time.time() - 48 * 3600
+
+    def age(self, *paths):
+        for path in paths:
+            os.utime(path, (self.old, self.old))
+
+    def guid(self, number, parent=None):
+        return (parent or self.root) / f"12345678-abcd-1234-abcd-{number:012d}.tmp"
+
+    def run_cli(self, *options):
+        return subprocess.run(
+            [sys.executable, str(HOOK_DIR / "temp_sweep.py"), "--root", str(self.root), *options],
+            capture_output=True, text=True, check=False, timeout=scaled(5),
+        )
+
+    def test_cli_removes_only_old_verified_candidates(self):
+        scoped, empty, unpacker, headless = (
+            self.root / name for name in (
+                "scoped_dir12_34", "scoped_dir12_35", "chrome_chrome_Unpacker_BeginUnzipping12_36", "HeadlessChrome37"
+            )
+        )
+        crx = scoped / "CRX_INSTALL" / "nested"
+        crx.mkdir(parents=True)
+        for folder in (empty, unpacker, headless):
+            folder.mkdir()
+        removable = {
+            self.guid(1, scoped): b"Cr24 content",
+            crx / "manifest.json": b"{}",
+            unpacker / "extension": b"unpacked",
+            headless / "file": b"headless",
+            self.guid(2).with_suffix(".TMP"): b"Cr24",
+            self.guid(3): b"",
+        }
+        young = self.root / "scoped_dir12_38"
+        young.mkdir()
+        recent_child = self.root / "HeadlessChrome39"
+        recent_child.mkdir()
+        # A recent directory alone is enough to keep the entire candidate.
+        recent_nested = recent_child / "nested"
+        recent_nested.mkdir()
+        unknown = self.root / "scoped_dir12_40"
+        bad_header = self.root / "scoped_dir12_41"
+        unrelated = self.root / "profile"
+        for folder in (unknown, bad_header, unrelated):
+            folder.mkdir()
+        keep = {
+            self.guid(4): b"Cr25",
+            self.guid(5, bad_header): b"Cr25",
+            self.guid(6, unrelated): b"Cr24",
+            unknown / "Preferences": b"{}",
+            self.guid(7, unknown): b"Cr24",
+        }
+        for path, data in (removable | keep).items():
+            path.write_bytes(data)
+        self.age(*removable, *keep, crx, crx.parent, scoped, empty, unpacker, headless,
+                 recent_child, unknown, bad_header, unrelated)
+        expected = {
+            "root": str(self.root), "removed_dirs": 4, "removed_files": 2,
+            "bytes_freed": sum(map(len, removable.values())),
+            "skipped_young": 2, "skipped_locked": 0, "skipped_unknown": 3,
+        }
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                options = ["--dry-run"] if dry_run else []
+                result = self.run_cli("--json", *options)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), dict(expected, dry_run=dry_run))
+                for path in (*removable, scoped, empty, unpacker, headless):
+                    self.assertEqual(path.exists(), dry_run, path)
+                for path in (*keep, young, recent_nested):
+                    self.assertTrue(path.exists(), path)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows exclusive file handles")
+    def test_exclusively_open_guid_is_locked(self):
+        import _winapi
+
+        for data in (b"", b"Cr24"):
+            with self.subTest(data=data):
+                path = self.guid(1)
+                path.write_bytes(data)
+                self.age(path)
+                handle = _winapi.CreateFile(
+                    str(path), _winapi.GENERIC_READ, 0, 0, _winapi.OPEN_EXISTING, 0, 0
+                )
+                try:
+                    result = self.run_cli("--json")
+                finally:
+                    _winapi.CloseHandle(handle)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["skipped_locked"], 1)
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_links_at_root_and_inside_candidate_are_skipped(self):
+        target = self.base / "target"
+        target.mkdir()
+        sentinel = target / "keep"
+        sentinel.write_bytes(b"fixture")
+        parent = self.root / "scoped_dir12_34"
+        nested = parent / "CRX_INSTALL" / "nested"
+        nested.mkdir(parents=True)
+        links = (self.root / "HeadlessChrome12", nested / "link")
+        for link in links:
+            try:
+                if os.name == "nt":
+                    import _winapi
+
+                    _winapi.CreateJunction(str(target), str(link))
+                else:
+                    link.symlink_to(target, target_is_directory=True)
+            except (AttributeError, ImportError, OSError) as exc:
+                self.skipTest(f"linked folder creation unavailable: {exc}")
+        self.age(parent, nested.parent, nested)
+        result = self.run_cli("--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["skipped_unknown"], 2)
+        self.assertEqual(sentinel.read_bytes(), b"fixture")
+        self.assertTrue(all(link.is_dir() for link in links))
+
+    def test_partial_directory_removal_counts_only_deleted_bytes(self):
+        folder = self.root / "HeadlessChrome12"
+        folder.mkdir()
+        removed, kept = folder / "removed", folder / "kept"
+        removed.write_bytes(b"removed")
+        kept.write_bytes(b"kept")
+        later = self.guid(1)
+        later.write_bytes(b"Cr24")
+        self.age(folder, removed, kept, later)
+
+        def rmtree(path, *, onerror):
+            self.assertEqual(path, folder)
+            removed.unlink()
+            onerror(os.unlink, kept, (PermissionError, PermissionError("locked"), None))
+
+        with mock.patch.object(self.module.shutil, "rmtree", side_effect=rmtree):
+            counts, status = self.module.sweep(self.root)
+        self.assertEqual(status, 0)
+        self.assertEqual((counts["removed_dirs"], counts["removed_files"], counts["skipped_locked"]), (0, 1, 1))
+        self.assertEqual(counts["bytes_freed"], len(b"removedCr24"))
+        self.assertTrue(kept.exists())
+        self.assertFalse(later.exists())
+
+    def test_cli_age_and_missing_root(self):
+        for age in ("0", "-1", "nan", "inf", "invalid"):
+            with self.subTest(age=age):
+                self.assertEqual(self.run_cli("--max-age-hours", age).returncode, 2)
+        path = self.guid(1)
+        path.write_bytes(b"Cr24")
+        recent = time.time() - 60
+        os.utime(path, (recent, recent))
+        result = self.run_cli("--dry-run", "--max-age-hours", "0.01")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("would remove 0 folders and 1 files, 4 B freed;", result.stdout)
+        self.assertTrue(path.exists())
+        result = self.run_cli("--root", str(self.base / "missing"), "--json")
+        self.assertEqual(result.returncode, 1, result.stderr)
+
+    def test_default_root_uses_local_temp_when_present(self):
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.base)}):
+            self.assertEqual(self.module.default_root(), self.root)
+        with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.base / "missing")}), \
+                mock.patch.object(self.module.tempfile, "gettempdir", return_value=str(self.base)):
+            self.assertEqual(self.module.default_root(), self.base)
+
+    def test_hook_stamps_once_per_day_and_spawns_detached(self):
+        old_result = {"removed_dirs": 7}
+        atomic_write_text(self.stamp, json.dumps({"last_run": "2000-01-01", "last_result": old_result}))
+        flags = ("DETACHED_PROCESS", "CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW")
+        with contextlib.ExitStack() as stack:
+            for flag, value in zip(flags, (8, 512, 134217728)):
+                stack.enter_context(mock.patch.object(subprocess, flag, value, create=True))
+            spawn = stack.enter_context(mock.patch.object(subprocess, "Popen"))
+            stack.enter_context(mock.patch.object(sys, "platform", "win32"))
+            stack.enter_context(mock.patch.object(sys, "stdin", io.StringIO("{invalid")))
+            output = stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            write = stack.enter_context(mock.patch.object(self.module, "atomic_write_text", wraps=atomic_write_text))
+            scan = stack.enter_context(mock.patch.object(self.module, "sweep"))
+            for _ in range(2):
+                self.assertEqual(self.module.main(["--hook"]), 0)
+        self.assertEqual(output.getvalue(), "")
+        write.assert_called_once()
+        scan.assert_not_called()
+        self.assertEqual(json.loads(self.stamp.read_text(encoding="utf-8")), {
+            "last_run": self.module.datetime.date.today().isoformat(), "last_result": old_result,
+        })
+        spawn.assert_called_once_with(
+            [sys.executable, str(HOOK_DIR / "temp_sweep.py"), "--run-from-hook"],
+            creationflags=8 | 512 | 134217728, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, close_fds=True,
+        )
+
+    def test_hook_swallows_exceptions_and_exits_silently(self):
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.object(sys, "stdin", io.StringIO()), \
+                mock.patch.object(self.module, "file_lock", side_effect=RuntimeError("fixture")), \
+                contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(self.module.main(["--hook"]), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(), "")
+
+    def test_worker_records_results_silently(self):
+        path = self.guid(1)
+        path.write_bytes(b"Cr24")
+        self.age(path)
+        today = self.module.datetime.date.today().isoformat()
+        atomic_write_text(self.stamp, json.dumps({"last_run": today}))
+        with mock.patch.object(sys, "platform", "win32"), mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.base)}), \
+                contextlib.redirect_stdout(io.StringIO()) as output, contextlib.redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(self.module.main(["--run-from-hook"]), 0)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(error.getvalue(), "")
+        self.assertFalse(path.exists())
+        stamp = json.loads(self.stamp.read_text(encoding="utf-8"))
+        self.assertEqual(stamp["last_run"], today)
+        self.assertEqual(stamp["last_result"]["removed_files"], 1)
+        self.assertEqual(stamp["last_result"]["bytes_freed"], 4)
+        self.assertIsNotNone(self.module.datetime.datetime.fromisoformat(stamp["finished"]).utcoffset())
+
+    def test_non_windows_default_cli_reports_and_hook_is_silent(self):
+        with mock.patch.object(sys, "platform", "linux"), mock.patch.object(sys, "stdin", io.StringIO()), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(self.module.main(["--hook"]), 0)
+            self.assertEqual(output.getvalue(), "")
+            self.assertEqual(self.module.main([]), 0)
+        self.assertEqual(output.getvalue(), "temp_sweep: Windows only, nothing to do\n")
+        self.assertFalse(self.stamp.exists())
 
 
 class CodexFirstGuardTests(HookCase):
@@ -1811,6 +2061,245 @@ class SessionContextTests(HookCase):
             with self.subTest(error=error), mock.patch.object(session_context, "file_lock", side_effect=error), mock.patch.object(session_context, "hooks_home", return_value=self.home), mock.patch.object(session_context, "git_run", return_value="false"), mock.patch.object(session_context, "process_context", return_value="none"):
                 session_context.build_context({"cwd": str(self.home), "source": "compact", "session_id": "compact-lock-failure"})
             self.assertFalse(stamp.exists())
+
+
+class SessionContextUpdateTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name).resolve()
+        self.home = self.base / "home"
+        local = self.home / ".claude" / "local"
+        local.mkdir(parents=True)
+        self.record = local / "installed.json"
+        self.state = local / "update-check.json"
+        self.source = self.base / "source"
+        self.clone = self.base / "installed clone"
+        self.today = datetime.date.today().isoformat()
+        self.fetch = mock.Mock()
+        self.enterContext(update_git_environment(self.home))
+        self.enterContext(mock.patch.dict(os.environ, {"HARNESS_UPDATE_CHECK_SECONDS": "60"}))
+
+    def git(self, cwd, *arguments):
+        result = subprocess.run(
+            ["git", "-C", str(cwd), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", *arguments],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def create_clone(self, *, behind=False):
+        origin = self.base / "origin.git"
+        self.git(self.base, "init", "--bare", "-q", "-b", "main", str(origin))
+        self.git(self.base, "init", "-q", "-b", "main", str(self.source))
+        (self.source / "tracked.txt").write_text("initial\n", encoding="utf-8")
+        self.git(self.source, "add", "tracked.txt")
+        self.git(self.source, "commit", "-qm", "initial")
+        self.git(self.source, "remote", "add", "origin", str(origin))
+        self.git(self.source, "push", "-q", "origin", "main")
+        self.git(self.base, "clone", "-q", str(origin), str(self.clone))
+        self.installed = self.git(self.clone, "rev-parse", "HEAD")
+        self.record.write_text(json.dumps({"folder": str(self.clone), "commit": self.installed}), encoding="utf-8")
+        if behind:
+            self.git(self.source, "commit", "--allow-empty", "-qm", "upstream change")
+            self.git(self.source, "push", "-q", "origin", "main")
+            self.git(self.clone, "fetch", "--quiet", "origin")
+            self.latest = self.git(self.clone, "rev-parse", "origin/main")
+
+    def run_update(self, source="startup"):
+        import session_context
+
+        with mock.patch.object(session_context, "read_payload", return_value={"source": source}), \
+                mock.patch.object(session_context, "build_context", return_value="existing context"), \
+                mock.patch.object(session_context, "start_update_fetch", self.fetch), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(session_context.main(), 0)
+        return json.loads(output.getvalue())
+
+    def assert_no_update(self, output):
+        self.assertNotIn("systemMessage", output)
+        self.assertEqual(output["hookSpecificOutput"]["additionalContext"], "existing context")
+
+    def assert_update(self, output, notice, instruction):
+        self.assertEqual(output["systemMessage"], notice)
+        self.assertEqual(output["hookSpecificOutput"]["additionalContext"], f"existing context\nupdate: {notice} {instruction}")
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today, "notified": self.today})
+
+    def test_update_fast_forward_and_fetch_only_once(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "symbolic-ref", "--delete", "refs/remotes/origin/HEAD")
+        notice = (f"Harness update available: 1 commit behind origin/main "
+                  f'(installed {self.installed[:7]}, latest {self.latest[:7]}). Say "update harness" to install it.')
+        instruction = (f'If the user agrees, run: git -C "{self.clone}" pull --ff-only, then python "{self.clone}/install.py". '
+                       "Ask first; never update without the user's yes.")
+        self.assert_update(self.run_update("clear"), notice, instruction)
+        self.assert_no_update(self.run_update())
+        self.fetch.assert_called_once_with(self.clone)
+
+    def test_update_up_to_date_checks_only_once_per_day(self):
+        self.create_clone()
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today})
+        with mock.patch("session_context.git_run") as git_run, \
+                mock.patch("session_context.atomic_write_text") as write:
+            self.assert_no_update(self.run_update())
+        git_run.assert_not_called()
+        write.assert_not_called()
+        self.fetch.assert_called_once_with(self.clone)
+
+    def test_update_timeout_is_silent_and_retries(self):
+        self.create_clone(behind=True)
+        with mock.patch.dict(os.environ, {"HARNESS_UPDATE_CHECK_SECONDS": "0.001"}), \
+                mock.patch("session_context.time") as update_time, \
+                mock.patch("session_context.git_run") as git_run:
+            update_time.monotonic.side_effect = [0, 0.01]
+            self.assert_no_update(self.run_update())
+        git_run.assert_not_called()
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today})
+        self.assertIn("systemMessage", self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today, "notified": self.today})
+        self.fetch.assert_called_once_with(self.clone)
+
+    def test_update_uncommitted_changes(self):
+        self.create_clone(behind=True)
+        (self.clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+        notice = f"Harness is 1 commit behind origin/main, but {self.clone} cannot fast-forward (uncommitted changes); update it by hand."
+        self.assert_update(self.run_update(), notice, "Explain the reason; do not run git commands to force it.")
+
+    def test_update_untracked_file_allows_fast_forward(self):
+        self.create_clone(behind=True)
+        (self.clone / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+        output = self.run_update()
+        self.assertTrue(output["systemMessage"].startswith("Harness update available: 1 commit behind origin/main "))
+
+    def test_update_wrong_branch(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "checkout", "-qb", "other")
+        notice = f"Harness is 1 commit behind origin/main, but {self.clone} cannot fast-forward (on branch other); update it by hand."
+        self.assert_update(self.run_update(), notice, "Explain the reason; do not run git commands to force it.")
+
+    def test_update_feature_commits_with_upstream_at_installed_commit_are_silent(self):
+        self.create_clone()
+        self.git(self.clone, "checkout", "-qb", "feature")
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "first feature change")
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "second feature change")
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today})
+
+    def test_update_feature_at_new_upstream_tip_requires_manual_update(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "checkout", "-qb", "feature", "origin/main")
+        notice = f"Harness is 1 commit behind origin/main, but {self.clone} cannot fast-forward (on branch feature); update it by hand."
+        self.assert_update(self.run_update(), notice, "Explain the reason; do not run git commands to force it.")
+
+    def test_update_diverged(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "local change")
+        notice = f"Harness is 1 commit behind origin/main, but {self.clone} cannot fast-forward (diverged from origin/main); update it by hand."
+        self.assert_update(self.run_update(), notice, "Explain the reason; do not run git commands to force it.")
+
+    def test_update_pending_install(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "merge", "--ff-only", "origin/main")
+        notice = (f"Harness clone at {self.clone} has 1 commit that was never installed "
+                  f'(installed {self.installed[:7]}, clone {self.latest[:7]}). Say "update harness" to install them.')
+        instruction = f'If the user agrees, run: python "{self.clone}/install.py". Ask first; never update without the user\'s yes.'
+        self.assert_update(self.run_update(), notice, instruction)
+
+    def test_update_dirty_clone_at_upstream_tip_is_silent(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "merge", "--ff-only", "origin/main")
+        (self.clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today})
+
+    def test_update_dirty_clone_with_pending_commits_and_upstream_ahead(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "merge", "--ff-only", "origin/main")
+        self.git(self.source, "commit", "--allow-empty", "-qm", "another upstream change")
+        self.git(self.source, "push", "-q", "origin", "main")
+        self.git(self.clone, "fetch", "--quiet", "origin")
+        (self.clone / "tracked.txt").write_text("edited\n", encoding="utf-8")
+        notice = f"Harness is 2 commits behind origin/main, but {self.clone} cannot fast-forward (uncommitted changes); update it by hand."
+        self.assert_update(self.run_update(), notice, "Explain the reason; do not run git commands to force it.")
+
+    def test_update_counts_only_descendants_of_installed_commit(self):
+        self.create_clone(behind=True)
+        self.git(self.clone, "checkout", "-qb", "local")
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "installed local change")
+        installed = self.git(self.clone, "rev-parse", "HEAD")
+        self.record.write_text(json.dumps({"folder": str(self.clone), "commit": installed}), encoding="utf-8")
+        self.git(self.clone, "checkout", "-q", "main")
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today})
+
+        self.git(self.clone, "merge", "--ff-only", "local")
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "first pending change")
+        self.git(self.clone, "commit", "--allow-empty", "-qm", "second pending change")
+        yesterday = (datetime.date.fromisoformat(self.today) - datetime.timedelta(days=1)).isoformat()
+        self.state.write_text(json.dumps({"fetched": self.today, "checked": yesterday}), encoding="utf-8")
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today})
+
+    def test_update_worktree_install_does_nothing(self):
+        self.create_clone(behind=True)
+        worktree = self.base / "worktree"
+        self.git(self.clone, "worktree", "add", "--detach", str(worktree), self.installed)
+        self.assertTrue((worktree / ".git").is_file())
+        self.record.write_text(json.dumps({"folder": str(worktree), "commit": self.installed}), encoding="utf-8")
+        self.assert_no_update(self.run_update())
+        self.fetch.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_update_resume_does_nothing(self):
+        self.create_clone(behind=True)
+        self.assert_no_update(self.run_update("resume"))
+        self.fetch.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_update_missing_install_record(self):
+        self.assert_no_update(self.run_update())
+        self.fetch.assert_not_called()
+        self.assertFalse(self.state.exists())
+
+    def test_update_missing_commit_object(self):
+        self.create_clone(behind=True)
+        self.record.write_text(json.dumps({"folder": str(self.clone), "commit": "0" * 40}), encoding="utf-8")
+        self.assert_no_update(self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today})
+
+    def test_update_invalid_state_and_fetch_failure(self):
+        self.create_clone(behind=True)
+        self.state.write_text(json.dumps({"fetched": "invalid", "notified": self.today}), encoding="utf-8")
+        self.fetch.side_effect = OSError("fixture launch failure")
+        self.assertIn("systemMessage", self.run_update())
+        self.assertEqual(read_json_test(self.state), {"fetched": self.today, "checked": self.today, "notified": self.today})
+        self.assert_no_update(self.run_update())
+        self.fetch.assert_called_once_with(self.clone)
+
+    def test_update_fetch_starts_in_background(self):
+        from session_context import start_update_fetch
+
+        with mock.patch("session_context.subprocess.Popen") as popen:
+            start_update_fetch(self.clone)
+        popen.assert_called_once()
+        args, kwargs = popen.call_args
+        self.assertEqual(args, (["git", "-C", str(self.clone), "fetch", "--quiet", "origin"],))
+        for stream in ("stdin", "stdout", "stderr"):
+            self.assertEqual(kwargs[stream], subprocess.DEVNULL)
+        self.assertEqual(kwargs["env"]["GIT_TERMINAL_PROMPT"], "0")
+        if os.name == "nt":
+            self.assertEqual(kwargs["creationflags"], subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP)
+        else:
+            self.assertIs(kwargs["start_new_session"], True)
+        self.assertEqual(popen.return_value.mock_calls, [])
+
+    def test_update_emit_context_without_message_keeps_old_json(self):
+        from _common import emit_context
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            emit_context("SessionStart", "caf\u00e9\nexample")
+        self.assertEqual(output.getvalue(), '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "caf\u00e9\\nexample"}}\n')
 
 
 class PrBriefNudgeTests(HookCase):
@@ -5415,6 +5904,60 @@ class InstallerTests(unittest.TestCase):
             "bundle\n",
         )
 
+    def test_update_install_records_git_head(self):
+        home = self.new_home("update-git-home")
+        copied = self.copy_repo_without_local_machine_files("update-git-repo")
+        with update_git_environment(home):
+            self.initialize_bundle_git(copied)
+            commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=copied, text=True).strip()
+            branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=copied, text=True).strip()
+            result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        record = read_json_test(home / ".claude" / "local" / "installed.json")
+        self.assertEqual(record, {"folder": str(copied), "commit": commit, "branch": branch})
+
+    def test_update_install_idempotence_and_commit_refresh(self):
+        home = self.new_home("update-repeat-home")
+        copied = self.copy_repo_without_local_machine_files("update-repeat-repo")
+        local = home / ".claude" / "local"
+        record = local / "installed.json"
+        with update_git_environment(home):
+            self.initialize_bundle_git(copied)
+            first = self.run_install(home, copied)
+            self.assertEqual(first.returncode, 0, first.stderr or first.stdout)
+            original = record.read_bytes()
+            repeated = self.run_install(home, copied)
+            self.assertEqual(repeated.returncode, 0, repeated.stderr or repeated.stdout)
+            self.assertEqual(record.read_bytes(), original)
+            self.assertEqual(list(local.glob("backup-*")), [])
+            subprocess.run(
+                ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=",
+                 "commit", "--allow-empty", "-qm", "Update fixture"],
+                cwd=copied, capture_output=True, text=True, check=True,
+            )
+            commit = subprocess.check_output(["git", "rev-parse", "--verify", "HEAD"], cwd=copied, text=True).strip()
+            updated = self.run_install(home, copied)
+        self.assertEqual(updated.returncode, 0, updated.stderr or updated.stdout)
+        self.assertNotEqual(commit, json.loads(original)["commit"])
+        self.assertEqual(read_json_test(record)["commit"], commit)
+
+    def test_update_install_without_git_and_dry_run(self):
+        home = self.new_home("update-no-git-home")
+        copied = self.copy_repo_without_local_machine_files("update-no-git-repo")
+        path = home / ".claude" / "local" / "installed.json"
+        self.assertFalse((copied / ".git").exists())
+        with update_git_environment(home):
+            dry = self.run_install(home, copied, ["--dry-run"])
+            self.assertEqual(dry.returncode, 0, dry.stderr or dry.stdout)
+            self.assertIn(f"ACTION  {path}  (would write)", dry.stdout)
+            self.assertEqual(list(home.iterdir()), [])
+            result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        record = read_json_test(path)
+        self.assertEqual(record["folder"], str(copied))
+        self.assertIsNone(record["commit"])
+        self.assertIsNone(record["branch"])
+
     def test_install_writes_who_i_am_stub_when_local_markdown_missing(self):
         home = self.new_home("identity-stub-home")
         copied = self.copy_repo_without_local_machine_files("identity-stub-repo")
@@ -7027,6 +7570,32 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("secret_guard.py", shell_entries[0]["hooks"][0]["command"])
         self.assertIn("destructive_guard.py", shell_entries[0]["hooks"][1]["command"])
 
+    def test_temp_sweep_hook_install_replaces_stale_entries(self):
+        home = self.new_home("temp sweep home")
+        copied = self.copy_repo_without_local_machine_files("temp-sweep-repo")
+        settings_path = home / ".claude" / "settings.json"
+        settings_path.parent.mkdir()
+        unrelated = {"matcher": "startup", "hooks": [{"type": "command", "command": "custom-start"}]}
+        stale = {"matcher": "resume", "hooks": [{"type": "command", "command": "python old/temp_sweep.py"}]}
+        settings_path.write_text(json.dumps({"hooks": {"SessionStart": [unrelated, stale, stale]}}), encoding="utf-8")
+        destination = home / ".claude" / "hooks" / "temp_sweep.py"
+        with mock.patch.dict(os.environ, {key: str(home) for key in ("HOME", "USERPROFILE", "XDG_CONFIG_HOME")}):
+            for _ in range(2):
+                result = self.run_install(home, copied)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                entries = read_json_test(settings_path)["hooks"]["SessionStart"]
+                self.assertIn(unrelated, entries)
+                self.assertTrue(destination.is_file())
+                matches = [entry for entry in entries if "temp_sweep" in json.dumps(entry)]
+                if sys.platform == "win32":
+                    self.assertEqual(len(matches), 1)
+                    self.assertEqual(matches[0]["matcher"], "startup")
+                    hook, = matches[0]["hooks"]
+                    self.assertEqual(hook["type"], "command")
+                    self.assertTrue(hook["command"].endswith(f' "{destination.as_posix()}" --hook'), hook)
+                else:
+                    self.assertEqual(matches, [])
+
     def test_codex_first_hook_merge_respects_flag_and_removes_old_entries(self):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
         installer = importlib.util.module_from_spec(spec)
@@ -7680,11 +8249,19 @@ class InstallerTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
         installer = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(installer)
+        watchdog_files = (
+            "windows/SNIPPINGTOOL_WATCHDOG.ps1", "windows/Register_SnippingTool_Watchdog.ps1",
+            "SNIPPINGTOOL_WATCHDOG_TEST.PY",
+        )
         for index, (plan_tools, publish) in enumerate(((True, True), (True, False), (False, True), (False, False))):
             with self.subTest(plan_tools=plan_tools, publish=publish):
                 copied = self.copy_repo_without_local_machine_files(f"bundle-owner-only-{index}-repo")
                 for filename in ("release.py", "release_test.py", "RELEASE.py", "RELEASE_TEST.py", "harvest_test.py", "run_harvest.py", "install_scheduler.py", "HARVEST_TEST.py", "RUN_HARVEST.py", "INSTALL_SCHEDULER.py"):
                     (copied / "tools" / filename).write_text("# Synthetic owner fixture\n", encoding="utf-8")
+                for filename in watchdog_files:
+                    path = copied / "tools" / filename
+                    path.parent.mkdir(exist_ok=True)
+                    path.write_text("# Synthetic owner fixture\n", encoding="utf-8")
                 (copied / "machines" / f"{TEST_MACHINE}.local.json").write_text(json.dumps({"plan_tools": plan_tools, "publish": publish}), encoding="utf-8")
                 bundle = self.base / f"bundle-owner-only-{index}.zip"
                 result = self.run_bundle(copied, bundle)
@@ -7701,8 +8278,15 @@ class InstallerTests(unittest.TestCase):
                 source = copied / "tools" / "release.py"
                 for relative in ("tools/release.py", "TOOLS/RELEASE.PY", "Tools/Release_Test.Py", "TOOLS/HARVEST_TEST.PY", "Tools/Run_Harvest.Py", "tools/install_scheduler.py"):
                     add(source, relative)
+                for filename in watchdog_files:
+                    add(source, f"Tools/{filename}")
                 add_tree(copied / "tools", "TOOLS")
                 self.assertFalse(any(name.casefold() in installer.OWNER_ONLY_EXCLUDED for name in entries))
+                added_names = {name.casefold() for name in entries}
+                for filename in watchdog_files:
+                    relative = f"tools/{filename.casefold()}"
+                    self.assertNotIn(relative, names)
+                    self.assertNotIn(relative, added_names)
 
     @unittest.skipUnless(BUNDLE_BUILD_TESTS, "bundle creation requires repository terms")
     def test_bundle_publish_machine_overlay(self):
@@ -9017,7 +9601,7 @@ class InstallerTests(unittest.TestCase):
         for output in (self.base / "manifest-publish.zip", self.base / "manifest-publish-directory"):
             result = self.run_bundle(copied, output)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertIn("(93 files)", result.stdout)
+            self.assertIn("(94 files)", result.stdout)
             if output.suffix == ".zip":
                 with zipfile.ZipFile(output) as archive:
                     self.assertNotIn("MANIFEST.txt", archive.namelist())

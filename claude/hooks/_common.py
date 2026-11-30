@@ -78,11 +78,13 @@ def nudge_disabled(value):
     return isinstance(value, (int, float, bool)) and value == 0
 
 
-def emit_context(event_name, text):
+def emit_context(event_name, text, *, system_message=None):
     output = {"hookSpecificOutput": {
         "hookEventName": event_name,
         "additionalContext": text,
     }}
+    if isinstance(system_message, str) and system_message:
+        output["systemMessage"] = system_message
     sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")
 
 

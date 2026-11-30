@@ -527,10 +527,10 @@ def command_path(path):
     return f'"{value}"' if " " in value else value
 
 
-def command_hook(interpreter, hook_path):
+def command_hook(interpreter, hook_path, *arguments):
     return {
         "type": "command",
-        "command": f"{command_path(interpreter)} {command_path(hook_path)}",
+        "command": " ".join((command_path(interpreter), command_path(hook_path), *arguments)),
         "timeout": 10,
     }
 
@@ -1490,7 +1490,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
         session = []
     session = [
         entry for entry in session
-        if not entry_mentions(entry, ("load-context", "session_context"))
+        if not entry_mentions(entry, ("load-context", "session_context", "temp_sweep"))
     ]
     session.append(
         {
@@ -1498,6 +1498,13 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
             "hooks": [command_hook(interpreter, hook_dir / "session_context.py")],
         }
     )
+    if sys.platform == "win32":
+        session.append(
+            {
+                "matcher": "startup",
+                "hooks": [command_hook(interpreter, hook_dir / "temp_sweep.py", "--hook")],
+            }
+        )
     hooks["SessionStart"] = session
 
     denied = hooks.get("PermissionDenied")
@@ -1644,6 +1651,8 @@ def bundle_commit(repo):
 OWNER_ONLY_EXCLUDED = frozenset(item.casefold() for item in (
     "tools/release.py", "tools/release_test.py",
     "tools/harvest_test.py", "tools/run_harvest.py", "tools/install_scheduler.py",
+    "tools/windows/snippingtool_watchdog.ps1", "tools/windows/register_snippingtool_watchdog.ps1",
+    "tools/snippingtool_watchdog_test.py",
 ))
 
 
@@ -2437,6 +2446,17 @@ def install_git_hooks(options):
     return 0
 
 
+def installed_git_value(repo, *arguments):
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", *arguments],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
 def install(options):
     if options["addon"] is not None:
         return build_addon(options)
@@ -2490,6 +2510,13 @@ def install(options):
     installer.write_bytes(
         name_file.parent / "harness-mode", (mode + "\n").encode("utf-8")
     )
+    repo = options["repo"]
+    has_git = git_marker.exists()
+    installer.write_bytes(local_dir / "installed.json", json_bytes({
+        "folder": str(repo),
+        "commit": installed_git_value(repo, "--verify", "HEAD") if has_git else None,
+        "branch": installed_git_value(repo, "--abbrev-ref", "HEAD") if has_git else None,
+    }))
 
     installer.write_bytes(local_dir / "machine.json", json_bytes(machine))
     installer.copy_file(
