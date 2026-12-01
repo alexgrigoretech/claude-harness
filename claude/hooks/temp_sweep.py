@@ -1,4 +1,4 @@
-"""Remove old Chrome extension install leftovers from the Temp root."""
+"""Remove old Chrome and harness test leftovers from the Temp root."""
 
 import argparse
 import datetime
@@ -19,6 +19,7 @@ from _common import atomic_write_text, file_lock, hooks_home, read_payload
 
 SCOPED_DIR = re.compile(r"scoped_dir\d+_\d+")
 CHROME_DIR = re.compile(r"chrome_\w*Unpacker_BeginUnzipping\d+_\d+|HeadlessChrome\d+")
+HARNESS_TEST_DIR_PREFIX = "harness-test-"
 GUID_TMP = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp", re.IGNORECASE
 )
@@ -83,12 +84,21 @@ def is_missing(path):
 def remove_directory(path, files):
     failed = False
 
-    def record_error(_function, _path, _exc_info):
+    def retry_read_only(function, failed_path, exc_info):
         nonlocal failed
+        if os.name == "nt" and isinstance(exc_info[1], PermissionError) and function in (os.unlink, os.rmdir):
+            try:
+                info = os.lstat(failed_path)
+                if not is_link(info) and info.st_file_attributes & stat.FILE_ATTRIBUTE_READONLY:
+                    os.chmod(failed_path, stat.S_IWRITE)
+                    function(failed_path)
+                    return
+            except OSError:
+                pass
         failed = True
 
     try:
-        shutil.rmtree(path, onerror=record_error)
+        shutil.rmtree(path, onerror=retry_read_only)
     except (OSError, RecursionError):
         failed = True
     if not failed or is_missing(path):
@@ -115,7 +125,9 @@ def sweep(root, *, dry_run=False, max_age_hours=DEFAULT_AGE_HOURS):
 
     for path in children:
         scoped = SCOPED_DIR.fullmatch(path.name) is not None
-        directory = scoped or CHROME_DIR.fullmatch(path.name) is not None
+        directory = (
+            scoped or CHROME_DIR.fullmatch(path.name) is not None or path.name.startswith(HARNESS_TEST_DIR_PREFIX)
+        )
         if not directory and not GUID_TMP.fullmatch(path.name):
             continue
         try:

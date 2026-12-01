@@ -2,11 +2,14 @@
 
 import argparse
 import json
+import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -28,6 +31,9 @@ QUOTA = re.compile(
 )
 ERROR = re.compile(r"^(?:\d{4}-\d{2}-\d{2}[T ][\d:.]+(?:Z|[+-]\d{2}:?\d{2})?\s+)?ERROR\b", re.I)
 RESET = re.compile(r"(?:try again at|try again in|resets at|reset at)\s+(.+?)(?:\.(?:\s|$)|$)", re.I)
+DEFAULT_STALL_MINUTES = 10
+STALL_POLL_SECONDS = 30
+HEADER_SEPARATOR = "-" * 8
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -36,7 +42,7 @@ class ArgumentParser(argparse.ArgumentParser):
 
 
 def parse_args(argv):
-    parser = ArgumentParser(description=__doc__, epilog=EXIT_HELP)
+    parser = ArgumentParser(description=__doc__, epilog=f"{EXIT_HELP} Both commands accept --stall-minutes.")
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("exec", "resume"):
         command = commands.add_parser(name, epilog=EXIT_HELP)
@@ -52,9 +58,15 @@ def parse_args(argv):
         command.add_argument("--model", metavar="M")
         command.add_argument("--effort", metavar="E")
         command.add_argument("--sandbox", metavar="MODE")
+        command.add_argument(
+            "--stall-minutes", type=int, default=DEFAULT_STALL_MINUTES, metavar="MINUTES",
+            help="report a stall after this many minutes without progress (default %(default)s, 0 disables)",
+        )
     args = parser.parse_args(argv)
     if args.command == "resume" and bool(args.session) == args.last:
         parser.error("resume requires either SESSION_ID or --last")
+    if args.stall_minutes < 0:
+        parser.error("--stall-minutes must be non-negative")
     args.overrides = []
     for name in ("model", "effort", "sandbox"):
         value = getattr(args, name)
@@ -178,10 +190,107 @@ def build_command(args, codex, out):
     return command
 
 
-def run_codex(command, prompt, log):
+def read_session_id(log):
+    lines = []
+    separators = 0
+    # Read through a separate handle so the child keeps its position in the log.
+    with open(log.name, encoding="utf-8", errors="replace") as source:
+        for line in source:
+            if not line.endswith("\n"):
+                break
+            lines.append(line)
+            if line == HEADER_SEPARATOR + "\n":
+                separators += 1
+                if separators == 2:
+                    break
+    session_id = read_run("".join(lines))[0].get("session id")
+    return session_id if session_id != "unknown" else None
+
+
+def session_snapshot(path):
+    try:
+        info = path.stat()
+    except OSError:
+        return None
+    if stat.S_ISREG(info.st_mode):
+        return (path, info.st_mtime_ns, info.st_size)
+    return None
+
+
+def newest_session(sessions, started, session_id=None):
+    suffix = f"{session_id}.jsonl" if session_id else ".jsonl"
+    newest = None
+    for directory, _, names in os.walk(sessions):
+        for name in names:
+            if not name.endswith(suffix):
+                continue
+            snapshot = session_snapshot(Path(directory, name))
+            if snapshot is None:
+                continue
+            if session_id:
+                return snapshot
+            if snapshot[1] > started and (newest is None or snapshot[1] > newest[1]):
+                newest = snapshot
+    return newest
+
+
+def run_codex(command, prompt, log, stall_minutes=DEFAULT_STALL_MINUTES):
+    if stall_minutes:
+        home = os.environ.get("CODEX_HOME")
+        sessions = (Path(home) if home else Path.home() / ".codex") / "sessions"
+        log_fd = log.fileno()
+        log_size = os.fstat(log_fd).st_size
+        header_size = 0
+        session_id = None
+        session_path = None
+        session = None
+        stalled = False
+        last_progress = time.monotonic()
+        started = time.time_ns()
     child = subprocess.Popen(command, stdin=prompt, stdout=log, stderr=subprocess.STDOUT)
     try:
-        return child.wait()
+        if not stall_minutes:
+            return child.wait()
+        while True:
+            try:
+                return child.wait(timeout=STALL_POLL_SECONDS)
+            except subprocess.TimeoutExpired:
+                pass
+            size = os.fstat(log_fd).st_size
+            if session_id is None and size != header_size:
+                try:
+                    session_id = read_session_id(log)
+                    header_size = size
+                except OSError:
+                    pass
+                if session_id is not None:
+                    session = None
+            if session_path is None:
+                latest = newest_session(sessions, started, session_id)
+                if session_id is not None and latest is not None:
+                    session_path = latest[0]
+            else:
+                latest = session_snapshot(session_path)
+            now = time.monotonic()
+            session_progress = latest is not None and latest != session and (
+                session is not None or latest[1] > started
+            )
+            if size > log_size or session_progress:
+                last_progress = now
+                stalled = False
+            log_size, session = size, latest
+            if not stalled and now - last_progress >= stall_minutes * 60:
+                name = session[0].name if session is not None else "none"
+                message = (
+                    f"STALL: no progress for {stall_minutes} minutes (log {size} bytes, session file {name}); "
+                    f"the run is still alive, pid {child.pid}"
+                )
+                print(message, file=sys.stderr, flush=True)
+                try:
+                    log_size += os.write(log_fd, f"\n{message}\n".encode("utf-8"))
+                except OSError:
+                    pass
+                stalled = True
     except KeyboardInterrupt:
         try:
             child.terminate()
@@ -211,7 +320,7 @@ def read_run(text, prompt_text=None):
     reset = "unknown"
     for line in text.splitlines():
         if separators < 2:
-            if line == "-" * 8:
+            if line == HEADER_SEPARATOR:
                 separators += 1
             elif separators == 1:
                 key, separator, value = line.partition(":")
@@ -309,7 +418,7 @@ def main(argv=None):
         command = build_command(args, codex, out)
         with prompt.open("rb") as source, log.open("wb") as target:
             try:
-                code = run_codex(command, source, target)
+                code = run_codex(command, source, target, stall_minutes=args.stall_minutes)
             except KeyboardInterrupt:
                 code = 130
             except FileNotFoundError:

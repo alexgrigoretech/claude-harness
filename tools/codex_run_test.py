@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from functools import partial
 from pathlib import Path
 from unittest import mock
 
@@ -66,7 +67,7 @@ class CodexRunTests(unittest.TestCase):
     def configure(self, value):
         self.machine.write_text(json.dumps(value), encoding="utf-8-sig")
 
-    def fake_run(self, command, prompt, log):
+    def fake_run(self, command, prompt, log, *, stall_minutes):
         self.assertEqual(prompt.mode, "rb")
         self.assertEqual(prompt.read(), self.prompt.read_bytes())
         self.assertFalse(self.out.exists(), "stale output must be removed before launch")
@@ -539,6 +540,14 @@ class CodexRunTests(unittest.TestCase):
         self.run.assert_not_called()
         self.preflight.assert_not_called()
 
+    def test_stall_minutes_reaches_exec_and_resume(self):
+        for command in ("exec", "resume"):
+            for options, expected in (([], 10), (["--stall-minutes", "0"], 0)):
+                with self.subTest(command=command, options=options):
+                    self.assertEqual(self.invoke(self.arguments(command) + options)[0], 0)
+                    self.assertEqual(self.run.call_args.kwargs["stall_minutes"], expected)
+                    self.assertNotIn("--stall-minutes", self.run.call_args.args[0])
+
     def test_codex_disappears_before_launch(self):
         self.run.side_effect = FileNotFoundError()
         self.assertEqual(self.invoke(), (127, "next: install codex or fix PATH\n", "codex_run: codex not found on PATH\n"))
@@ -619,6 +628,7 @@ class ParsingTests(unittest.TestCase):
                     codex_run.main(arguments)
                 self.assertEqual(raised.exception.code, 0)
                 self.assertIn(codex_run.EXIT_HELP, " ".join(output.getvalue().split()))
+                self.assertIn("--stall-minutes", output.getvalue())
 
 
 class SandboxScriptTests(unittest.TestCase):
@@ -749,30 +759,158 @@ class SandboxScriptTests(unittest.TestCase):
 
 
 class ChildProcessTests(unittest.TestCase):
+    session_id = "11111111-1111-4111-8111-111111111111"
+    rollout = f"rollout-2026-01-01T00-00-00-{session_id}.jsonl"
+    other_rollout = "rollout-2026-01-01T00-00-00-22222222-2222-4222-8222-222222222222.jsonl"
+
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.enterContext((self.home / "run.log").open("w+b"))
+        self.started = 1_700_000_000_000_000_000
+
     def test_stdin_and_combined_log(self):
         child = mock.Mock()
         child.wait.return_value = 7
-        prompt, log = object(), object()
+        prompt = object()
         with mock.patch.object(codex_run.subprocess, "Popen", return_value=child) as popen:
-            self.assertEqual(codex_run.run_codex(["fixture-codex", "exec"], prompt, log), 7)
-        popen.assert_called_once_with(["fixture-codex", "exec"], stdin=prompt, stdout=log, stderr=subprocess.STDOUT)
+            self.assertEqual(codex_run.run_codex(["fixture-codex", "exec"], prompt, self.log), 7)
+        popen.assert_called_once_with(["fixture-codex", "exec"], stdin=prompt, stdout=self.log, stderr=subprocess.STDOUT)
+        child.wait.assert_called_once_with(timeout=30)
 
     def test_interrupt_terminates_and_waits(self):
         child = mock.Mock()
         child.wait.side_effect = [KeyboardInterrupt(), 0]
         with mock.patch.object(codex_run.subprocess, "Popen", return_value=child):
             with self.assertRaises(KeyboardInterrupt):
-                codex_run.run_codex(["fixture-codex"], object(), object())
+                codex_run.run_codex(["fixture-codex"], object(), self.log)
         child.terminate.assert_called_once_with()
-        self.assertEqual(child.wait.call_args_list, [mock.call(), mock.call(timeout=5)])
+        self.assertEqual(child.wait.call_args_list, [mock.call(timeout=30), mock.call(timeout=5)])
 
     def test_interrupt_kills_unresponsive_child(self):
         child = mock.Mock()
         child.wait.side_effect = [KeyboardInterrupt(), subprocess.TimeoutExpired("fixture-codex", 5), 0]
         with mock.patch.object(codex_run.subprocess, "Popen", return_value=child):
             with self.assertRaises(KeyboardInterrupt):
-                codex_run.run_codex(["fixture-codex"], object(), object())
+                codex_run.run_codex(["fixture-codex"], object(), self.log)
         child.kill.assert_called_once_with()
+
+    def run_with_polls(self, actions, stall_minutes=1):
+        child = mock.Mock(pid=1234)
+        actions = iter(actions)
+        elapsed = 0
+        stderr = io.StringIO()
+        command = ["fixture-codex"]
+
+        def wait(timeout=None):
+            nonlocal elapsed
+            if timeout is None:
+                elapsed += 600
+                return 7
+            action = next(actions, ...)
+            if action is ...:
+                return 7
+            self.assertEqual(timeout, 20)
+            elapsed += timeout
+            if action is not None:
+                action()
+            raise subprocess.TimeoutExpired(command, timeout)
+
+        child.wait.side_effect = wait
+        with (
+            mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)}),
+            mock.patch.object(codex_run, "STALL_POLL_SECONDS", 20),
+            mock.patch.object(codex_run.time, "monotonic", side_effect=lambda: elapsed),
+            mock.patch.object(codex_run.time, "time_ns", return_value=self.started),
+            mock.patch.object(codex_run.subprocess, "Popen", return_value=child),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.assertEqual(codex_run.run_codex(command, object(), self.log, stall_minutes=stall_minutes), 7)
+        child.kill.assert_not_called()
+        child.terminate.assert_not_called()
+        child.send_signal.assert_not_called()
+        if not stall_minutes:
+            child.wait.assert_called_once_with()
+        self.log.seek(0)
+        log_lines = self.log.read().decode("utf-8").splitlines()
+        self.assertEqual([line for line in log_lines if line.startswith("STALL:")], stderr.getvalue().splitlines())
+        return stderr.getvalue().splitlines()
+
+    def write_session(self, name, content, since_start):
+        session = self.home / "sessions" / "2026" / "01" / "01" / name
+        session.parent.mkdir(parents=True, exist_ok=True)
+        session.write_bytes(content)
+        mtime = self.started + since_start * 1_000_000_000
+        os.utime(session, ns=(mtime, mtime))
+
+    def grow_log(self):
+        os.write(self.log.fileno(), b"progress\n")
+
+    def write_header(self):
+        os.write(self.log.fileno(), HEADER.replace("fixture-session", self.session_id).encode("utf-8"))
+
+    def test_still_run_warns_once_and_keeps_waiting(self):
+        self.write_session("stale.jsonl", b"old session", -1)
+        self.assertEqual(self.run_with_polls([None] * 8), [
+            "STALL: no progress for 1 minutes (log 0 bytes, session file none); the run is still alive, pid 1234",
+        ])
+
+    def test_log_growth_prevents_warning(self):
+        self.assertEqual(self.run_with_polls([None, self.grow_log] * 5), [])
+
+    def test_session_size_and_mtime_changes_prevent_warning(self):
+        self.assertEqual(self.run_with_polls([
+            None, lambda: self.write_session("active.jsonl", b"entry", 1),
+            None, lambda: self.write_session("active.jsonl", b"entries", 1),
+            None, lambda: self.write_session("active.jsonl", b"entries", 2),
+            None, None,
+        ]), [])
+
+    def test_other_rollout_growth_does_not_mask_stall(self):
+        self.write_session(self.rollout, b"own session", -600)
+        other_writes = [
+            partial(self.write_session, self.other_rollout, b"x" * index, index)
+            for index in range(1, 9)
+        ]
+        with mock.patch.object(codex_run.os, "walk", wraps=codex_run.os.walk) as walk:
+            warnings = self.run_with_polls([self.write_header, *other_writes])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn(f"session file {self.rollout}", warnings[0])
+        walk.assert_called_once_with(self.home / "sessions")
+
+    def test_own_rollout_growth_prevents_warning(self):
+        with mock.patch.object(codex_run.os, "walk", wraps=codex_run.os.walk) as walk:
+            self.assertEqual(self.run_with_polls([
+                self.write_header, lambda: self.write_session(self.rollout, b"old", -600),
+                lambda: self.write_session(self.rollout, b"entries", -600), None,
+                lambda: self.write_session(self.rollout, b"entries", 2), None, None,
+            ]), [])
+        self.assertEqual(walk.call_count, 2)
+
+    def test_newest_rollout_counts_until_session_id_line_is_complete(self):
+        partial_header = HEADER.replace("fixture-session", self.session_id).split(self.session_id, 1)[0]
+        partial_header += self.session_id[:8]
+        other_writes = [
+            partial(self.write_session, self.other_rollout, b"x" * index, index)
+            for index in range(1, 7)
+        ]
+        self.assertEqual(self.run_with_polls([
+            partial(os.write, self.log.fileno(), partial_header.encode("utf-8")), *other_writes,
+        ]), [])
+
+    def test_zero_disables_stall_check(self):
+        with mock.patch.object(codex_run, "newest_session") as newest:
+            self.assertEqual(self.run_with_polls([None] * 8, stall_minutes=0), [])
+        newest.assert_not_called()
+
+    def test_progress_rearms_warning(self):
+        def resume_progress():
+            self.write_session("other.jsonl", b"entry", 1)
+            self.write_session("active.jsonl", b"entry", 2)
+
+        warnings = self.run_with_polls([None] * 5 + [resume_progress] + [None] * 5)
+        self.assertEqual(len(warnings), 2)
+        self.assertIn("session file none", warnings[0])
+        self.assertIn("session file active.jsonl", warnings[1])
 
 
 if __name__ == "__main__":

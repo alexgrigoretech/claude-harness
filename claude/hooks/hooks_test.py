@@ -22,6 +22,7 @@ from _common import atomic_write_text, expand_path, file_lock, nudge_disabled, n
 
 
 HOOK_DIR = Path(__file__).resolve().parent
+TEST_TEMP_PREFIX = "harness-test-"
 
 
 def parse_time_scale(value):
@@ -153,7 +154,7 @@ class TestTimeScaleTests(unittest.TestCase):
 
 class AtomicWriteTextTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
 
@@ -302,7 +303,7 @@ class AtomicWriteTextTests(unittest.TestCase):
 
 class FileLockTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(temporary.cleanup)
         self.path = Path(temporary.name).resolve() / "nested" / "shared.json"
 
@@ -564,7 +565,7 @@ class FileLockTests(unittest.TestCase):
 class HookCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
+        cls.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         cls.home = Path(cls.temporary.name).resolve()
 
     @classmethod
@@ -601,7 +602,7 @@ class TempSweepTests(unittest.TestCase):
         import temp_sweep
 
         self.module = temp_sweep
-        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX))).resolve()
         self.home = self.base / "home"
         self.root = self.base / "Temp"
         self.root.mkdir()
@@ -680,6 +681,60 @@ class TempSweepTests(unittest.TestCase):
                     self.assertEqual(path.exists(), dry_run, path)
                 for path in (*keep, young, recent_nested):
                     self.assertTrue(path.exists(), path)
+
+    def test_sweep_removes_only_old_harness_test_directories(self):
+        old = self.root / (TEST_TEMP_PREFIX + "x")
+        young = self.root / (TEST_TEMP_PREFIX + "young")
+        anonymous = self.root / "tmpabc123"
+        nested = anonymous / old.name
+        file = self.root / (TEST_TEMP_PREFIX + "file")
+        for folder in (old, young, anonymous, nested):
+            folder.mkdir()
+        payload = old / "fixture"
+        payload.write_bytes(b"fixture")
+        file.write_bytes(b"keep")
+        self.age(old, payload, anonymous, nested, file)
+
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                counts, status = self.module.sweep(self.root, dry_run=dry_run)
+                self.assertEqual(status, 0)
+                self.assertEqual(counts["removed_dirs"], 1)
+                self.assertEqual(counts["removed_files"], 0)
+                self.assertEqual(counts["bytes_freed"], len(b"fixture"))
+                self.assertEqual(counts["skipped_young"], 1)
+                self.assertEqual(old.exists(), dry_run)
+                self.assertEqual(payload.exists(), dry_run)
+                for path in (young, anonymous, nested, file):
+                    self.assertTrue(path.exists(), path)
+
+    @unittest.skipUnless(os.name == "nt", "requires Windows read-only file deletion rules")
+    def test_sweep_removes_read_only_harness_test_files(self):
+        folder = self.root / (TEST_TEMP_PREFIX + "read-only")
+        folder.mkdir()
+        payload = folder / "fixture"
+        payload.write_bytes(b"fixture")
+        git = shutil.which("git")
+        if git:
+            with update_git_environment(self.home):
+                for args in (
+                    ["init", "-q"],
+                    ["add", payload.name],
+                    ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=",
+                     "commit", "-qm", "Test fixture"],
+                ):
+                    result = subprocess.run(
+                        [git, *args], cwd=folder, capture_output=True, text=True, check=False, timeout=scaled(10),
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+        self.age(folder, *folder.rglob("*"))
+        payload.chmod(0o444)
+
+        counts, status = self.module.sweep(self.root)
+        self.assertEqual(status, 0)
+        self.assertEqual(counts["removed_dirs"], 1)
+        self.assertEqual(counts["skipped_locked"], 0)
+        self.assertFalse(folder.exists())
 
     @unittest.skipUnless(os.name == "nt", "requires Windows exclusive file handles")
     def test_exclusively_open_guid_is_locked(self):
@@ -1145,7 +1200,7 @@ class DestructiveGuardTests(HookCase):
             self.assertTrue(is_temp(str(root / "claude" / "session" / "x")))
 
     def test_default_temp_roots_subprocess(self):
-        directory = Path(tempfile.mkdtemp())
+        directory = Path(tempfile.mkdtemp(prefix=TEST_TEMP_PREFIX))
         self.addCleanup(shutil.rmtree, directory)
         for index in range(3):
             (directory / f"file{index}.txt").write_text("fixture\n", encoding="utf-8")
@@ -1901,6 +1956,86 @@ class SessionContextTests(HookCase):
         value = json.loads(result.stdout)
         return value["hookSpecificOutput"]["additionalContext"]
 
+    def context_with_disk_usage(self, disk_usage, *, temp=None):
+        import session_context
+
+        payload = {"cwd": str(self.home)}
+        temp = self.home.parent if temp is None else temp
+        with (
+            mock.patch.object(session_context, "read_payload", return_value=payload),
+            mock.patch.object(session_context, "hooks_home", return_value=self.home),
+            mock.patch.object(session_context, "git_run", return_value="false"),
+            mock.patch.object(session_context, "process_context", return_value="none"),
+            mock.patch.object(session_context.tempfile, "gettempdir", return_value=str(temp)),
+            mock.patch.object(session_context.shutil, "disk_usage", disk_usage),
+            contextlib.redirect_stdout(io.StringIO()) as output,
+        ):
+            self.assertEqual(session_context.main(), 0)
+        context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+        self.assertIn(f"cwd: {self.home}", context.splitlines())
+        return context
+
+    def test_low_disk_warns_once_for_shared_volume(self):
+        gb = 1024**3
+        usage = mock.Mock(return_value=mock.Mock(free=9 * gb + 3 * gb // 8, total=120 * gb + gb // 2))
+        context = self.context_with_disk_usage(usage)
+        volume = self.home.drive.upper() or next(path for path in self.home.parents if path.is_mount())
+        warnings = [line for line in context.splitlines() if line.startswith("Low disk:")]
+        self.assertEqual(warnings, [
+            f"Low disk: 9.4 GB free of 120.5 GB on {volume} (home and Temp); test suites and builds fail when it fills. "
+            f"Clear old folders in {self.home.parent} or run temp_sweep.py."
+        ])
+        usage.assert_called_once_with(self.home)
+
+    def test_low_disk_skips_warning_at_or_above_threshold(self):
+        threshold = 10 * 1024**3
+        for free in (threshold, threshold + 1):
+            with self.subTest(free=free):
+                usage = mock.Mock(return_value=mock.Mock(free=free, total=20 * threshold))
+                self.assertNotIn("Low disk:", self.context_with_disk_usage(usage))
+                usage.assert_called_once_with(self.home)
+
+    def test_low_disk_uses_percent_threshold_for_small_volume(self):
+        gb = 1024**3
+        total = 39 * gb // 10
+        for free, warns in ((38 * gb // 10, False), (2 * gb // 10, True)):
+            with self.subTest(free=free):
+                usage = mock.Mock(return_value=mock.Mock(free=free, total=total))
+                context = self.context_with_disk_usage(usage)
+                if warns:
+                    self.assertIn("Low disk: 0.2 GB free of 3.9 GB", context)
+                else:
+                    self.assertNotIn("Low disk:", context)
+
+    def test_low_disk_home_warning_suggests_freeing_space_on_home_volume(self):
+        home_drive = self.home.drive.upper()
+        volume = home_drive or next(path for path in self.home.parents if path.is_mount())
+        temp_drive = ("Y:" if home_drive == "Z:" else "Z:") if home_drive else ""
+        temp = Path(f"{temp_drive}/test-temp")
+        temp_device = self.home.stat().st_dev + 1
+        original_stat = Path.stat
+
+        def stat(path, *args, **kwargs):
+            if path == temp:
+                return mock.Mock(st_dev=temp_device)
+            return original_stat(path, *args, **kwargs)
+
+        gb = 1024**3
+        usage = mock.Mock(side_effect=[mock.Mock(free=2 * gb, total=100 * gb), mock.Mock(free=30 * gb, total=100 * gb)])
+        with mock.patch.object(Path, "stat", stat):
+            context = self.context_with_disk_usage(usage, temp=temp)
+        warnings = [line for line in context.splitlines() if line.startswith("Low disk:")]
+        self.assertEqual(warnings, [
+            f"Low disk: 2.0 GB free of 100.0 GB on {volume} (home); test suites and builds fail when it fills. "
+            f"Free space on {volume}."
+        ])
+        self.assertEqual(usage.call_args_list, [mock.call(self.home), mock.call(temp)])
+
+    def test_low_disk_skips_warning_on_disk_usage_error(self):
+        usage = mock.Mock(side_effect=OSError("usage unavailable"))
+        self.assertNotIn("Low disk:", self.context_with_disk_usage(usage))
+        usage.assert_called_once_with(self.home)
+
     def test_matching_identity(self):
         repo = self.create_repo()
         context = self.context(repo)
@@ -2065,7 +2200,7 @@ class SessionContextTests(HookCase):
 
 class SessionContextUpdateTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name).resolve()
         self.home = self.base / "home"
@@ -4102,7 +4237,7 @@ class TurnProgressTests(HookCase):
 
 class NativeShellTests(unittest.TestCase):
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(temporary.cleanup)
         self.base = Path(temporary.name)
         if os.name == "nt":
@@ -4204,7 +4339,7 @@ class ProgressStatusLineTests(unittest.TestCase):
     )
 
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
+        temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(temporary.cleanup)
         self.home = Path(temporary.name)
         self.progress = self.home / ".claude" / "local" / "progress"
@@ -4922,7 +5057,7 @@ class InstallerTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX) as temporary:
             home = Path(temporary).resolve() / "home with spaces"
             home.mkdir()
             yield module, module.Installer(home, REPO, False), home
@@ -5122,7 +5257,7 @@ class InstallerTests(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        with tempfile.TemporaryDirectory() as temporary:
+        with tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX) as temporary:
             installer = mock.Mock(home=Path(temporary), repo=REPO)
             module.install_remote_skills(installer, {"remote": {"probe": {"ssh": "probe-alias"}}}, REPO)
             text = installer.write_bytes.call_args.args[1].decode()
@@ -5286,7 +5421,7 @@ class InstallerTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
+        cls.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         cls.base = Path(cls.temporary.name).resolve()
 
     @classmethod
@@ -5463,6 +5598,159 @@ class InstallerTests(unittest.TestCase):
         self.assertFalse((home / ".claude" / "skills" / "fixtureskill").exists())
         self.assertEqual(read_json_test(home / ".claude" / "local" / "pack-skills.json"), {"skills": []})
         self.assertFalse((folder / "fixturetool").exists())
+
+    def test_base_skills_first_install_and_recorded_retirement(self):
+        module, copied, home, machine, folder = self.pack_fixture("base-skills-retired")
+        sources = copied / "claude" / "skills"
+        source = sources / "fixtureskill"
+        source.mkdir()
+        (source / "SKILL.md").write_bytes(b"fixtureskill\n")
+        destination = home / ".claude" / "skills" / source.name
+        synced = destination.with_name("synced") / "SKILL.md"
+        synced.parent.mkdir(parents=True)
+        synced.write_bytes(b"synced\n")
+        record = home / ".claude" / "local" / "base-skills.json"
+        names = sorted(path.name for path in sources.iterdir() if path.is_dir())
+
+        self.assertFalse(record.exists())
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual((destination / "SKILL.md").read_bytes(), b"fixtureskill\n")
+        self.assertEqual(synced.read_bytes(), b"synced\n")
+        self.assertEqual(read_json_test(record), {"skills": names})
+
+        local_edit = b"local edit to a retired skill\n"
+        (destination / "SKILL.md").write_bytes(local_edit)
+        (source / "SKILL.md").unlink()
+        source.rmdir()
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse(destination.exists())
+        self.assertEqual(synced.read_bytes(), b"synced\n")
+        self.assertEqual(read_json_test(record), {"skills": [name for name in names if name != source.name]})
+        backup_path = destination.relative_to(home) / "SKILL.md"
+        backups = list(record.parent.glob(f"backup-*/{backup_path.as_posix()}"))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), local_edit)
+
+    def assert_retired_base_skill_preserves_link(self, create_link):
+        with self.gh_credentials_fixture() as (module, installer, home):
+            target = home / "linked-target"
+            target.mkdir()
+            skill = target / "SKILL.md"
+            content = b"linked skill content\n"
+            skill.write_bytes(content)
+            folder = home / ".claude" / "skills" / "fixtureskill"
+            folder.parent.mkdir(parents=True)
+            record = home / ".claude" / "local" / "base-skills.json"
+            record.parent.mkdir(parents=True)
+            previous = {"skills": [folder.name]}
+            record.write_bytes(module.json_bytes(previous))
+            create_link(folder, target)
+            self.assertEqual(folder.resolve(strict=True), target)
+
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                module.install_base_skills(installer, home / "repo")
+            self.assertIn(f"ACTION  {folder}  (skipped (not a plain folder))", output.getvalue().splitlines())
+            self.assertEqual(folder.resolve(strict=True), target)
+            self.assertEqual(skill.read_bytes(), content)
+            self.assertEqual(read_json_test(record), previous)
+            self.assertIsNone(installer.backup_root)
+
+    @unittest.skipUnless(os.name == "nt", "junctions require Windows")
+    def test_retired_base_skill_preserves_junction(self):
+        def create_junction(folder, target):
+            try:
+                result = subprocess.run(
+                    ["cmd", "/c", "mklink", "/J", folder.name, os.path.relpath(target, folder.parent)],
+                    cwd=folder.parent, capture_output=True, text=True, check=False,
+                )
+            except OSError as exc:
+                self.skipTest(f"junction creation unavailable: {exc}")
+            if result.returncode:
+                self.skipTest(f"junction creation unavailable: {result.stderr or result.stdout}")
+            self.assertFalse(folder.is_symlink())
+
+        self.assert_retired_base_skill_preserves_link(create_junction)
+
+    def test_retired_base_skill_preserves_symlink(self):
+        def create_symlink(folder, target):
+            try:
+                folder.symlink_to(target, target_is_directory=True)
+            except OSError as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+
+        self.assert_retired_base_skill_preserves_link(create_symlink)
+
+    def test_base_skills_dry_run_leaves_home_and_record_untouched(self):
+        module, copied, home, machine, folder = self.pack_fixture("base-skills-dry-run")
+        destination = home / ".claude" / "skills" / "fixtureskill"
+        destination.mkdir(parents=True)
+        record = home / ".claude" / "local" / "base-skills.json"
+        installer = module.Installer(home, copied, True)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            module.install_base_skills(installer, copied)
+        self.assertNotIn(f"ACTION  {destination}  (would remove)", output.getvalue())
+        self.assertFalse(record.exists())
+
+        record.parent.mkdir(parents=True)
+        original = module.json_bytes({"skills": [destination.name]})
+        record.write_bytes(original)
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            module.install_base_skills(installer, copied)
+        self.assertIn(f"ACTION  {destination}  (would remove)", output.getvalue())
+        self.assertIn(f"ACTION  {record}  (would write)", output.getvalue())
+        self.assertTrue(destination.is_dir())
+        self.assertEqual(record.read_bytes(), original)
+
+    def test_base_skill_moved_to_pack_is_not_removed(self):
+        module, copied, home, machine, folder = self.pack_fixture("base-skill-moved-to-pack")
+        pack_source = folder / "skills" / "fixtureskill"
+        base_source = copied / "claude" / "skills" / pack_source.name
+        pack_source.rename(base_source)
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        local = home / ".claude" / "local"
+        record = local / "base-skills.json"
+        self.assertIn(base_source.name, read_json_test(record)["skills"])
+
+        base_source.rename(pack_source)
+        machine["packs"] = ["fixturepack"]
+        (copied / "machines" / f"{TEST_MACHINE}.json").write_bytes(module.json_bytes(machine))
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        destination = home / ".claude" / "skills" / pack_source.name
+        self.assertNotIn(f"ACTION  {destination}  (removed)", result.stdout)
+        self.assertIn(f"ACTION  {destination}  (unchanged)", result.stdout)
+        self.assertEqual((destination / "SKILL.md").read_bytes(), (pack_source / "SKILL.md").read_bytes())
+        self.assertNotIn(pack_source.name, read_json_test(record)["skills"])
+        self.assertEqual(read_json_test(local / "pack-skills.json"), {"skills": [pack_source.name]})
+
+    def test_base_skills_ignore_invalid_records_and_retry_failed_removals(self):
+        module, copied, home, machine, folder = self.pack_fixture("base-skills-retry")
+        destination = home / ".claude" / "skills" / "fixtureskill"
+        destination.mkdir(parents=True)
+        record = home / ".claude" / "local" / "base-skills.json"
+        record.parent.mkdir(parents=True)
+        installer = module.Installer(home, copied, False)
+        names = sorted(path.name for path in (copied / "claude" / "skills").iterdir() if path.is_dir())
+        for content in (b"\xff", b"{", b"[]", b'{"skills": null}', b'{"skills": ["fixtureskill", "../synced"]}'):
+            with self.subTest(content=content), contextlib.redirect_stdout(io.StringIO()):
+                record.write_bytes(content)
+                module.install_base_skills(installer, copied)
+                self.assertTrue(destination.is_dir())
+                self.assertEqual(read_json_test(record), {"skills": names})
+
+        record.write_bytes(module.json_bytes({"skills": [destination.name]}))
+        with mock.patch.object(installer, "remove", return_value=False) as remove, contextlib.redirect_stdout(io.StringIO()):
+            module.install_base_skills(installer, copied)
+        remove.assert_called_once_with(destination)
+        self.assertTrue(destination.is_dir())
+        self.assertEqual(read_json_test(record), {"skills": sorted([*names, destination.name])})
+        with contextlib.redirect_stdout(io.StringIO()):
+            module.install_base_skills(installer, copied)
+        self.assertFalse(destination.exists())
+        self.assertEqual(read_json_test(record), {"skills": names})
 
     def test_packs_listed_bundle_install_and_pack_tests(self):
         module, copied, home, machine, folder = self.pack_fixture("packs-listed")
@@ -6525,6 +6813,76 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual(config.read_bytes(), original)
             self.assertEqual(output.getvalue(), f"ACTION  {config}  (unchanged)\n")
             self.assertIsNone(installer.backup_root)
+
+    def test_codex_model_catalog_reports_membership_after_config(self):
+        copied = self.copy_repo_without_local_machine_files("codex-catalog-repo")
+        models = [{"slug": "gpt-6.2-sol", "description": "\u00e9 \u0101"}, {"slug": "gpt-6-luna"}]
+        metadata = {"client_version": "0.171.0", "fetched_at": "2026-12-01T10:00:00Z"}
+        cases = (
+            ("listed", {**metadata, "models": models}, b'model = "gpt-6.2-sol"\nmodel_reasoning_effort = "high"\n',
+             "unchanged", "codex_model gpt-6.2-sol is in this login's model list (Codex CLI 0.171.0)"),
+            ("unlisted", {**metadata, "models": models[1:]}, None, "skipped (no ~/.codex/config.toml)",
+             "warning: codex_model gpt-6.2-sol is not in this login's model list (1 models, cache from Codex CLI 0.171.0, fetched 2026-12-01T10:00:00Z); set codex_model in machine.local.json"),
+            ("no-metadata", {"models": []}, b"[broken", "skipped (config.toml did not parse)",
+             "warning: codex_model gpt-6.2-sol is not in this login's model list (0 models, cache from Codex CLI unknown, fetched unknown); set codex_model in machine.local.json"),
+            ("no-cache", None, None, "skipped (no ~/.codex/config.toml)", None),
+        )
+        for name, catalog, original, config_status, cache_status in cases:
+            with self.subTest(name=name):
+                home = self.new_home(f"codex-catalog-{name}-home")
+                local = home / ".claude" / "local" / "machine.local.json"
+                local.parent.mkdir(parents=True)
+                local.write_text(json.dumps({"codex_model": "gpt-6.2-sol", "codex_effort": "high"}), encoding="utf-8")
+                config = home / ".codex" / "config.toml"
+                cache = config.with_name("models_cache.json")
+                config.parent.mkdir()
+                if original is not None:
+                    config.write_bytes(original)
+                if catalog is not None:
+                    cache.write_text(json.dumps(catalog, ensure_ascii=False), encoding="utf-8")
+                before = {path: path.read_bytes() for path in (config, cache) if path.is_file()}
+
+                result = self.run_install(home, copied)
+
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                expected = [f"ACTION  {config}  ({config_status})"]
+                if cache_status is not None:
+                    expected.append(f"ACTION  {cache}  ({cache_status})")
+                self.assertEqual([line for line in result.stdout.splitlines() if str(config) in line or str(cache) in line], expected)
+                self.assertEqual({path: path.read_bytes() for path in (config, cache) if path.is_file()}, before)
+
+    def test_codex_model_catalog_skips_unreadable_or_malformed_cache(self):
+        copied = self.copy_repo_without_local_machine_files("codex-catalog-malformed-repo")
+        for name, original in (
+            ("utf8", b'{"models": [], "description": "\xff"}'),
+            ("json", b"{"),
+            ("root", b"[]"),
+            ("models", b'{"models": {}}'),
+            ("slug", b'{"models": [{"slug": 1}]}'),
+            ("unreadable", None),
+        ):
+            with self.subTest(name=name):
+                home = self.new_home(f"codex-catalog-{name}-home")
+                local = home / ".claude" / "local" / "machine.local.json"
+                local.parent.mkdir(parents=True)
+                local.write_text(json.dumps({"codex_model": "gpt-6.2-sol"}), encoding="utf-8")
+                cache = home / ".codex" / "models_cache.json"
+                cache.parent.mkdir()
+                if original is None:
+                    cache.mkdir()
+                else:
+                    cache.write_bytes(original)
+
+                result = self.run_install(home, copied)
+
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                self.assertEqual([line for line in result.stdout.splitlines() if str(cache) in line], [
+                    f"ACTION  {cache}  (skipped (models cache did not parse))",
+                ])
+                if original is None:
+                    self.assertTrue(cache.is_dir())
+                else:
+                    self.assertEqual(cache.read_bytes(), original)
 
     def test_codex_model_absent_is_inserted_first(self):
         for index, (original, expected) in enumerate((
@@ -10573,7 +10931,7 @@ class ProxyInstallerTests(unittest.TestCase):
     run_bundle = InstallerTests.run_bundle
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
         self.home = self.new_home("home with spaces")
@@ -11312,7 +11670,7 @@ echo %CLIPROXY_API_KEY%
 
 class CommitMsgGuardTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.home = Path(self.temporary.name).resolve()
 
     def tearDown(self):
@@ -11398,7 +11756,7 @@ class CommitMsgGuardTests(unittest.TestCase):
 
 class GhCredentialHelperTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
         self.bin = self.base / "bin"
@@ -11507,7 +11865,7 @@ class GhCredentialHelperTests(unittest.TestCase):
 
 class GitHooksInstallTests(unittest.TestCase):
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.base = Path(self.temporary.name).resolve()
         self.home = self.base / "home"
         self.home.mkdir()
@@ -11598,7 +11956,7 @@ class CheckWritingTests(unittest.TestCase):
     def setUp(self):
         if not (REPO / "tools" / "check_writing.py").is_file():
             self.skipTest("writing checker is absent from the repository")
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.base = Path(self.temporary.name).resolve()
 
     def tearDown(self):
@@ -11696,7 +12054,7 @@ class HardWrapTests(unittest.TestCase):
         spec.loader.exec_module(cls.check_writing)
 
     def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory()
+        self.temporary = tempfile.TemporaryDirectory(prefix=TEST_TEMP_PREFIX)
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
 

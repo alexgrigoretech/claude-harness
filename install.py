@@ -203,15 +203,60 @@ def pack_skill_sources(repo, packs):
     return sources
 
 
-def install_pack_skills(installer, sources):
-    record = installer.home / ".claude" / "local" / "pack-skills.json"
+def read_skill_record(record):
     try:
         previous = read_json(record)
     except (OSError, ValueError):
         previous = {}
     previous = previous.get("skills", []) if isinstance(previous, dict) else []
     if not isinstance(previous, list) or any(not isinstance(name, str) or not name or name in {".", ".."} or "/" in name or "\\" in name or Path(name).drive for name in previous):
-        previous = []
+        return []
+    return previous
+
+
+def is_plain_skill_folder(folder):
+    return (
+        not folder.is_symlink()
+        and folder.resolve(strict=True).parts == (folder.parent.resolve() / folder.name).parts
+        and folder.is_dir()
+    )
+
+
+def install_base_skills(installer, repo, pack_skills=()):
+    record = installer.home / ".claude" / "local" / "base-skills.json"
+    skills = repo / "claude" / "skills"
+    sources = sorted(path for path in skills.iterdir() if path.is_dir()) if skills.is_dir() else []
+    retained = {source.name for source in sources}
+    active_names = {os.path.normcase(name) for name in retained}
+    active_names.update(os.path.normcase(name) for name in pack_skills)
+    for name in sorted(set(read_skill_record(record))):
+        if os.path.normcase(name) in active_names:
+            continue
+        destination = installer.home / ".claude" / "skills" / name
+        try:
+            plain_folder = is_plain_skill_folder(destination)
+        except (FileNotFoundError, NotADirectoryError):
+            if not os.path.lexists(destination):
+                installer.action(destination, "skipped")
+                continue
+            plain_folder = False
+        except (OSError, RuntimeError):
+            plain_folder = False
+        if not plain_folder:
+            installer.action(destination, "skipped (not a plain folder)")
+            retained.add(name)
+            continue
+        installer.backup(destination)
+        if not installer.remove(destination) and os.path.lexists(destination):
+            retained.add(name)
+    for source in sources:
+        installer.sync_directory(source, installer.home / ".claude" / "skills" / source.name)
+    installer.write_bytes(record, json_bytes({"skills": sorted(retained)}))
+
+
+def install_pack_skills(installer, sources):
+    record = installer.home / ".claude" / "local" / "pack-skills.json"
+    previous = read_skill_record(record)
     retained = set(sources)
     for name in sorted(set(previous) - sources.keys()):
         if not (installer.repo / "claude" / "skills" / name).exists():
@@ -1009,8 +1054,7 @@ Never put the prompt on the command line; always use the prompt file. Never run 
         if folder.name.casefold() in active_names or not is_generated_remote_skill(path):
             continue
         try:
-            expected_folder = skills.resolve() / folder.name
-            if folder.is_symlink() or folder.resolve(strict=True).parts != expected_folder.parts or path.is_symlink():
+            if not is_plain_skill_folder(folder) or path.is_symlink():
                 installer.action(folder, "skipped (not a plain folder)")
                 continue
             extra_files = any(child != path for child in folder.iterdir())
@@ -1395,6 +1439,13 @@ def rewrite_codex_toml_key(content, key, desired, parsed):
 
 
 def install_codex_effort(installer, machine):
+    install_codex_config(installer, machine)
+    model = machine.get("codex_model")
+    if isinstance(model, str) and model:
+        warn_codex_model_catalog(installer, machine)
+
+
+def install_codex_config(installer, machine):
     values = [("model", machine.get("codex_model")),
               ("model_reasoning_effort", machine.get("codex_effort", DEFAULT_CODEX_EFFORT))]
     values = [(key, value) for key, value in values if value is not None]
@@ -1428,6 +1479,45 @@ def install_codex_effort(installer, machine):
             installer.action(path, status)
     if None in statuses:
         installer.write_bytes(path, content)
+
+
+def warn_codex_model_catalog(installer, machine):
+    path = installer.home / ".codex" / "models_cache.json"
+    skipped = "skipped (models cache did not parse)"
+    try:
+        cache = read_json(path)
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, RecursionError):
+        installer.action(path, skipped)
+        return
+
+    models = cache.get("models") if isinstance(cache, dict) else None
+    if not isinstance(models, list) or any(
+        not isinstance(entry, dict) or not isinstance(entry.get("slug"), str) for entry in models
+    ):
+        installer.action(path, skipped)
+        return
+
+    client_version = cache.get("client_version", "unknown")
+    fetched_at = cache.get("fetched_at", "unknown")
+    if not all(isinstance(value, str) and value.isprintable() for value in (client_version, fetched_at)):
+        installer.action(path, skipped)
+        return
+
+    model = machine["codex_model"]
+    if any(entry["slug"] == model for entry in models):
+        status = f"codex_model {model} is in this login's model list (Codex CLI {client_version})"
+    else:
+        status = (
+            f"warning: codex_model {model} is not in this login's model list "
+            f"({len(models)} models, cache from Codex CLI {client_version}, fetched {fetched_at}); "
+            "set codex_model in machine.local.json"
+        )
+    try:
+        installer.action(path, status)
+    except UnicodeEncodeError:
+        installer.action(path, skipped)
 
 
 def merge_settings(existing, machine, home, *, statusline_available=True, installer=None):
@@ -2547,12 +2637,7 @@ def install(options):
     install_proxy(installer, machine, statusline_installed, key, proxy_conflicts)
     for source in sorted((options["repo"] / "claude" / "hooks").glob("*.py")):
         installer.copy_file(source, options["home"] / ".claude" / "hooks" / source.name)
-    skills = options["repo"] / "claude" / "skills"
-    if skills.is_dir():
-        for source in sorted(path for path in skills.iterdir() if path.is_dir()):
-            installer.sync_directory(
-                source, options["home"] / ".claude" / "skills" / source.name
-            )
+    install_base_skills(installer, options["repo"], pack_skills)
     install_pack_skills(installer, pack_skills)
     install_gh_credentials(installer, machine)
     install_remote_skills(installer, machine, options["repo"], pack_skills)

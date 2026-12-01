@@ -5,12 +5,17 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 from glob import glob
 from pathlib import Path
 
 from _common import atomic_write_text, emit_context, file_lock, hooks_home, load_machine, normalize_session_id, nudge_stamp, read_payload
+
+
+LOW_DISK_BYTES = 10 * 1024**3
 
 
 def reason(exc):
@@ -273,6 +278,39 @@ def health_context(health):
     )
 
 
+def low_disk_context(home):
+    try:
+        temp = Path(tempfile.gettempdir())
+        home_device, temp_device = (path.stat().st_dev for path in (home, temp))
+        home_drive, temp_drive = (path.drive.upper() for path in (home, temp))
+        if home_device == temp_device or (home_drive and home_drive == temp_drive):
+            checks = [(home, home_device, "home and Temp")]
+        else:
+            checks = [(home, home_device, "home"), (temp, temp_device, "Temp")]
+
+        warnings = []
+        for path, device, label in checks:
+            usage = shutil.disk_usage(path)
+            if usage.free >= min(LOW_DISK_BYTES, usage.total // 10):
+                continue
+            volume = path.drive.upper()
+            if not volume:
+                volume = path.resolve(strict=True)
+                while volume != volume.parent and volume.parent.stat().st_dev == device:
+                    volume = volume.parent
+            if label == "home":
+                action = f"Free space on {volume}."
+            else:
+                action = f"Clear old folders in {temp} or run temp_sweep.py."
+            warnings.append(
+                f"Low disk: {usage.free / 1024**3:.1f} GB free of {usage.total / 1024**3:.1f} GB on {volume} "
+                f"({label}); test suites and builds fail when it fills. {action}"
+            )
+        return warnings
+    except OSError:
+        return []
+
+
 def build_context(payload):
     lines = []
     try:
@@ -337,6 +375,7 @@ def build_context(payload):
         lines.append(f"handoff: unavailable ({reason(exc)})")
 
     home = hooks_home()
+    lines.extend(low_disk_context(home))
     if payload.get("source") == "compact":
         if handoff_failed:
             lines.insert(0, "compacted: the context was just compacted; the handoff lookup failed, check the working folder for HANDOFF files before continuing")
