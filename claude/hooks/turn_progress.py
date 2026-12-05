@@ -220,6 +220,23 @@ def prune_states(folder, now, active_path):
         except OSError:
             continue
 
+    titles_folder = folder.parent / "titles"
+    active_title = titles_folder / active_path.with_suffix(".txt").name
+    try:
+        titles = list(titles_folder.glob("*.txt"))
+    except OSError:
+        return
+    for path in titles:
+        if path == active_title:
+            continue
+        try:
+            if path.stat().st_mtime < cutoff:
+                with file_lock(path, timeout=0, discard=True):
+                    if path.stat().st_mtime < cutoff:
+                        path.unlink()
+        except OSError:
+            continue
+
 
 def log_finished(log, key, state):
     if state.get("background") is True:
@@ -254,60 +271,116 @@ def log_finished(log, key, state):
         return
 
 
+def clean_title(name):
+    name = "".join(char for char in name if unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
+    return " ".join(name.split())
+
+
+def title_text(base, state, timestamp):
+    phase = state.get("state") if state else None
+    if phase not in ("working", "waiting"):
+        return f"{base} ✓"
+
+    label = f"{base} ⏳" if phase == "waiting" else base
+    eta = state.get("eta_at")
+    if eta is None:
+        return label if phase == "waiting" else f"{base} …"
+    left = eta - timestamp
+    if left < -1800:
+        return label if phase == "waiting" else f"{base} …"
+    elapsed = max(0, timestamp - state["started_at"])
+    percent = min(95, int(elapsed * 100 // (elapsed + left))) if left > 0 else 95
+    return f"{label} ~{percent}%"
+
+
+def terminal_sequence(path, cwd, state):
+    try:
+        try:
+            base = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            base = Path(cwd).name if isinstance(cwd, str) and cwd else ""
+        title = title_text(clean_title(base) or "Claude", state, int(now()))
+        return "\x1b]2;" + title + "\x07"
+    except Exception:
+        return None
+
+
+def finish_turn(path, log, key):
+    if not path.is_file():
+        return
+    with file_lock(path, timeout=2):
+        timestamp = int(now())
+        state = read_state(path)
+        if state is None or (state and state["state"] != "working"):
+            return
+        log_completion = bool(state)
+        if not state:
+            state = fresh_state("", timestamp)
+        state.update(state="done", finished_at=timestamp)
+        save_state(path, state, timestamp)
+    if log_completion:
+        log_finished(log, key, state)
+
+
 def hook():
     payload = read_payload()
     if not payload:
         return
     event = payload.get("hook_event_name")
     key = session_key(payload.get("session_id"))
-    if not key or event not in ("UserPromptSubmit", "Stop"):
+    if not key or event not in ("UserPromptSubmit", "Stop", "PostToolUse"):
         return
     home = hooks_home()
-    if (load_machine(home) or {}).get("progress_line") is False:
+    machine = load_machine(home) or {}
+    if machine.get("progress_line") is False:
         return
+    title_enabled = machine.get("terminal_title") is not False
+    if event == "PostToolUse":
+        if not title_enabled or payload.get("tool_name") not in ("Bash", "PowerShell"):
+            return
+        tool_input = payload.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
+        if not isinstance(command, str) or not re.search(r"turn_progress\.py[\"']?\s+(set|title)\b", command):
+            return
+
     folder = home / ".claude" / "local" / "progress"
     path = folder / f"{key}.json"
     log = folder / "log.jsonl"
-    if event == "Stop" and not path.is_file():
+    title_path = folder.parent / "titles" / f"{key}.txt"
+    if event != "UserPromptSubmit":
+        if event == "Stop":
+            finish_turn(path, log, key)
+        if title_enabled:
+            sequence = terminal_sequence(title_path, payload.get("cwd"), read_state(path))
+            if sequence is not None:
+                print(json.dumps({"terminalSequence": sequence}))
         return
 
     with file_lock(path, timeout=2):
         timestamp = int(now())
-        if event == "Stop":
-            state = read_state(path)
-            if state is None or (state and state["state"] != "working"):
-                return
-            log_completion = bool(state)
-            if not state:
-                state = fresh_state("", timestamp)
-            state.update(state="done", finished_at=timestamp)
-        else:
-            prompt = payload.get("prompt")
-            prompt = prompt.lstrip() if isinstance(prompt, str) else ""
-            notification = prompt.startswith(SYSTEM_NOTIFICATION_PREFIXES) or (
-                prompt.startswith(AGENT_MESSAGE_PREFIX) and "<agent-message" in prompt[len(AGENT_MESSAGE_PREFIX):]
-            )
-            state = read_state(path) if notification else None
-            if not (
-                state and state["state"] in ("working", "waiting")
-                and (updated_at := state.get("updated_at")) is not None
-                and timestamp - updated_at <= LIVE_STATE_MAX_AGE
-                and timestamp - state["started_at"] <= LIVE_STATE_MAX_TOTAL_AGE
-            ):
-                if not notification and PROMPT_TAG.match(prompt):
-                    prompt = PROMPT_TAG.sub(" ", COMMAND_MESSAGE.sub(" ", prompt))
-                state = fresh_state("background update" if notification else prompt, timestamp)
-                if notification:
-                    state["background"] = True
+        prompt = payload.get("prompt")
+        prompt = prompt.lstrip() if isinstance(prompt, str) else ""
+        notification = prompt.startswith(SYSTEM_NOTIFICATION_PREFIXES) or (
+            prompt.startswith(AGENT_MESSAGE_PREFIX) and "<agent-message" in prompt[len(AGENT_MESSAGE_PREFIX):]
+        )
+        state = read_state(path) if notification else None
+        if not (
+            state and state["state"] in ("working", "waiting")
+            and (updated_at := state.get("updated_at")) is not None
+            and timestamp - updated_at <= LIVE_STATE_MAX_AGE
+            and timestamp - state["started_at"] <= LIVE_STATE_MAX_TOTAL_AGE
+        ):
+            if not notification and PROMPT_TAG.match(prompt):
+                prompt = PROMPT_TAG.sub(" ", COMMAND_MESSAGE.sub(" ", prompt))
+            state = fresh_state("background update" if notification else prompt, timestamp)
+            if notification:
+                state["background"] = True
         save_state(path, state, timestamp)
-    if event == "Stop":
-        if log_completion:
-            log_finished(log, key, state)
-        return
 
     interpreter = shlex.quote(Path(sys.executable).as_posix())
     hook_path = shlex.quote(Path(__file__).resolve().as_posix())
-    emit_context(event, f'Progress row: for multi-step work run "{interpreter} {hook_path} set --session {key} --desc <ten words> --steps <done>/<total> --minutes <left>" at the start and when a step finishes; add --waiting before ending a turn with background work still running.')
+    sequence = terminal_sequence(title_path, payload.get("cwd"), state) if title_enabled else None
+    emit_context(event, f'Progress row: for multi-step work run "{interpreter} {hook_path} set --session {key} --desc <ten words> --steps <done>/<total> --minutes <left>" at the start and when a step finishes; add --waiting before ending a turn with background work still running.', terminal_sequence=sequence)
     prune_states(folder, timestamp, path)
 
 
@@ -345,10 +418,28 @@ def set_progress():
     update.add_argument("--waiting", action="store_true")
     update.add_argument("--job")
     update.add_argument("--job-done")
+    title = commands.add_parser("title", allow_abbrev=False)
+    title.add_argument("--session", required=True)
+    title.add_argument("--name", required=True)
     args = parser.parse_args()
     key = session_key(args.session)
     if not key:
-        update.error("invalid session id")
+        (title if args.command == "title" else update).error("invalid session id")
+
+    if args.command == "title":
+        name = clean_title(args.name)
+        if len(name) > 60:
+            title.error("name must be at most 60 characters")
+        path = hooks_home() / ".claude" / "local" / "titles" / f"{key}.txt"
+        with file_lock(path, discard=True):
+            if name:
+                atomic_write_text(path, name)
+            else:
+                path.unlink(missing_ok=True)
+        if name and not name.isascii() and sys.stdout.encoding:
+            sys.stdout.reconfigure(encoding="utf-8")
+        print(f"title set: {name}" if name else "title cleared")
+        return
 
     folder = hooks_home() / ".claude" / "local" / "progress"
     path = folder / f"{key}.json"

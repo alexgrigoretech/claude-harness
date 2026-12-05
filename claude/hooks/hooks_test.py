@@ -1179,6 +1179,209 @@ class DestructiveGuardTests(HookCase):
         self.assertIn("confirm-delete=2 does not match the measured 3", result.stderr)
         self.assertEqual(len(list(directory.iterdir())), 3)
 
+    def test_wrappers_and_assignments_keep_destructive_counts(self):
+        self.files()
+        self.init_repo()
+        path = self.base / "file"
+        path.write_text("initial\n", encoding="utf-8")
+        self.git("add", "file")
+        self.git("commit", "-qm", "add file")
+        path.write_text("modified\n", encoding="utf-8")
+        long_flag = "-" * 2
+        checkout = f"git checkout {long_flag} file"
+        reset = f"git reset {long_flag}hard"
+        for bare, wrapped_commands, tool, kind, count in (
+            ("rm -rf build", (
+                "timeout 30 rm -rf build",
+                "timeout -k 5 30 rm -rf build",
+                "if rm -rf build; then echo ok; fi",
+                "while rm -rf build; do break; done",
+                "until rm -rf build; do break; done",
+            ), "Bash", "delete", 3),
+            (checkout, (f"timeout 30 {checkout}",), "Bash", "discard", 1),
+            (reset, (f"timeout 30 {reset}",), "Bash", "discard", 1),
+            ("Remove-Item -Recurse build", ("$r = Remove-Item -Recurse build",), "PowerShell", "delete", 3),
+        ):
+            for command in (bare, *wrapped_commands):
+                with self.subTest(command=command):
+                    self.assert_count(self.invoke(command, tool=tool), kind, count)
+        for command in ("timeout 30 git status", "if git status; then echo ok; fi"):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+
+    def test_bash_case_arms_keep_destructive_counts(self):
+        self.files()
+        for label in ("a)", "a )"):
+            with self.subTest(label=label):
+                self.assert_count(self.invoke(f"case $x in {label} rm -rf build ;; esac"), "delete", 3)
+        self.assert_allowed(self.invoke("case $x in a) echo ok ;; esac"))
+
+    def test_powershell_blocks_keep_destructive_counts(self):
+        self.files()
+        bare = "Remove-Item -Recurse build"
+        self.assert_count(self.invoke(bare, tool="PowerShell"), "delete", 3)
+        for clause in (
+            "if (Test-Path build)", "while (Test-Path build)", "elseif (Test-Path build)",
+            "foreach ($f in $files)", 'if (Test-Path (Join-Path $root "fixture)"))',
+            "for ($i = 0; $i -lt 1; $i++)", "until (Test-Path build)", "switch ($x)",
+            "if ($false) { Write-Output ok; } elseif (Test-Path build)",
+            "else", "do", "try", "catch", "finally",
+        ):
+            with self.subTest(clause=clause):
+                self.assert_count(self.invoke(f"{clause} {{ {bare} }}", tool="PowerShell"), "delete", 3)
+        self.assert_allowed(self.invoke("if (Test-Path build) { Get-ChildItem build }", tool="PowerShell"))
+
+    def test_wrapper_probe_commands(self):
+        self.files()
+        for tool, command, count in (
+            ("Bash", "rm -rf build", 3),
+            ("Bash", "timeout 30 rm -rf build", 3),
+            ("Bash", "timeout -k 5 30 rm -rf build", 3),
+            ("Bash", "if rm -rf build; then echo ok; fi", 3),
+            ("Bash", "while rm -rf build; do break; done", 3),
+            ("Bash", "until rm -rf build; do break; done", 3),
+            ("Bash", "case $x in a) rm -rf build ;; esac", 3),
+            ("Bash", "echo build | xargs rm -rf", "unmeasured"),
+            ("Bash", "cat > notes.txt <<'EOF'\nrm -rf build\nEOF", 3),
+            ("PowerShell", "Remove-Item -Recurse build", 3),
+            ("PowerShell", "if (Test-Path build) { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "foreach ($f in $files) { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "while ($true) { Remove-Item -Recurse build; break }", 3),
+            ("PowerShell", "$r = Remove-Item -Recurse build", 3),
+            ("PowerShell", "try { Remove-Item -Recurse build } catch { }", 3),
+            ("PowerShell", "if ($x) { echo a } else { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "if (Test-Path build) { Remove-Item -Recurse build } else { echo ok }", 3),
+            ("PowerShell", "try { echo a } catch { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "if(Test-Path build){Remove-Item -Recurse build}", 3),
+            ("PowerShell", "if ($ok) {Remove-Item -Recurse build}", 3),
+            ("PowerShell", """if ("a" -match '(') { echo x }\nRemove-Item -Recurse build""", 3),
+            ("PowerShell", "Get-ChildItem | ForEach-Object { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "Get-ChildItem | Where-Object { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "& { Remove-Item -Recurse build }", 3),
+            ("PowerShell", "Invoke-Command -ScriptBlock { Remove-Item -Recurse build }", 3),
+            ("Bash", "case $x in (a) rm -rf build ;; esac", 3),
+            ("Bash", "case $x in a)rm -rf build ;; esac", 3),
+            ("Bash", "{ rm -rf build; }", 3),
+            ("Bash", "(cd . && rm -rf build)", 3),
+            ("Bash", "f() { rm -rf build; }; f", 3),
+            ("Bash", "function f { rm -rf build; }; f", 3),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_count(self.invoke(command, tool=tool), "delete", count)
+        for tool, command in (
+            ("Bash", "case $x in a) echo ok ;; esac"),
+            ("Bash", "timeout 30 git status"),
+            ("Bash", "if git status; then echo ok; fi"),
+            ("Bash", "echo 'rm -rf build'"),
+            ("PowerShell", "if (Test-Path build) { Get-ChildItem build }"),
+            ("PowerShell", "$n = (Get-ChildItem build).Count"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_allowed(self.invoke(command, tool=tool))
+
+    def test_unread_destructive_occurrences_require_confirmation(self):
+        self.files()
+        flag = "-" * 2
+        for tool, command, kind in (
+            ("Bash", "coproc rm -rf build", "delete"),
+            ("Bash", r"coproc \rm -rf build", "delete"),
+            ("Bash", "rm -rf build; coproc rm -rf build", "delete"),
+            ("Bash", "echo $(coproc rm -rf build; true)", "delete"),
+            ("Bash", 'echo "$(coproc rm -rf build)"', "delete"),
+            ("PowerShell", "Start-Job Remove-Item -Recurse build", "delete"),
+            ("Bash", "coproc git clean -fd", "delete"),
+            ("Bash", f"coproc git reset {flag}hard", "discard"),
+            ("Bash", f"(coproc git reset {flag}hard)", "discard"),
+            ("Bash", f"echo $(git reset {flag}hard)", "discard"),
+            ("Bash", f"coproc git checkout {flag} file", "discard"),
+            ("Bash", "coproc git restore file", "discard"),
+            ("Bash", "coproc git stash drop", "drop"),
+            ("Bash", "coproc git stash clear", "drop"),
+            ("Bash", "coproc git branch -f fixture", "drop"),
+            ("Bash", 'coproc git -C "$main" branch -D "$br" 2>&1', "drop"),
+            ("Bash", f"coproc git push {flag}force origin main", "overwrite"),
+            ("Bash", f"coproc git push {flag}delete origin fixture", "drop"),
+            ("Bash", f"coproc git push {flag}prune origin", "drop"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                result = self.invoke(command, tool=tool)
+                self.assert_count(result, kind, "unmeasured")
+                self.assertIn("not at a command position the guard can read", result.stderr)
+        for command in (
+            'coproc git -C "$main" branch -d "$br" 2>&1',
+            "coproc git branch -d fixture",
+            f"git rm -r {flag}cached build", "docker rm -f name", "npm rm left-pad",
+            f'"fixture tools/git.exe" rm -r {flag}cached build', f"git -C . rm -r {flag}cached build",
+            "echo rm -rf build", 'grep -rn "rm -rf" docs', "which rm",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+
+    def test_net_skips_document_heredocs_only(self):
+        self.files()
+        flag = "-" * 2
+        for body, kind in (
+            ("coproc rm -rf build", "delete"),
+            (f"Refer to git checkout FETCH_HEAD {flag} file in the notes.", "discard"),
+            ("echo $(coproc rm -rf build)", "delete"),
+        ):
+            for consumer in ("cat > notes.md", "tee notes.md", "bash", "psql"):
+                with self.subTest(consumer=consumer, body=body):
+                    result = self.invoke(f"{consumer} <<'EOF'\n{body}\nEOF")
+                    if consumer.startswith(("cat", "tee")):
+                        self.assert_allowed(result)
+                    else:
+                        self.assert_count(result, kind, "unmeasured")
+        command = "tee notes.md <<'DOC'; bash <<'CODE'\ncoproc git restore file\nDOC\ncoproc rm -rf build\nCODE"
+        result = self.invoke(command)
+        self.assert_count(result, "delete", "unmeasured")
+        self.assertNotIn("confirm-discard", result.stderr)
+        self.assert_count(self.invoke("cat <<'EOF'\nrm -rf build\nEOF"), "delete", 3)
+
+    def test_net_reads_piped_heredocs_and_document_expansions(self):
+        self.files()
+        for command in (
+            "cat <<'EOF' | bash\ncoproc rm -rf build\nEOF",
+            "tee notes.md <<'EOF' | bash\ncoproc rm -rf build\nEOF",
+            "cat > f <<EOF\n$(coproc rm -rf build)\nEOF",
+            "cat > f <<EOF\n'$(coproc rm -rf build)'\nEOF",
+            "tee -a notes.md <<EOF\n`coproc rm -rf build`\nEOF",
+            "cat <<'EOF'\ncoproc rm -rf build\nEOF",
+            "tee -a <<'EOF'\ncoproc rm -rf build\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command), "delete", "unmeasured")
+        for command in (
+            "cat > notes.md <<'EOF'\ncoproc rm -rf build\nEOF",
+            "cat > notes.md <<'EOF'\n$(coproc rm -rf build)\nEOF",
+            "cat > notes.md <<EOF\n\\$(coproc rm -rf build)\nEOF",
+            f"cat >> notes.md <<EOF\nSee git checkout FETCH_HEAD {'-' * 2} file in the notes.\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+
+    def test_unterminated_heredocs_keep_existing_delete_counts(self):
+        self.files()
+        tail = " <<'EOF'\ncoproc rm -rf build"
+        self.assert_allowed(self.invoke("cat > note.md" + tail))
+        self.assert_count(self.invoke("bash" + tail), "delete", "unmeasured")
+
+    def test_net_scopes_rm_subcommands_to_their_host(self):
+        self.files()
+        for command in (
+            f"aws s3 rm s3://bucket/key {'-' * 2}recursive",
+            f"sudo aws s3 rm s3://bucket/key {'-' * 2}recursive",
+            "gsutil rm -r gs://bucket/path",
+            "docker image rm -f name",
+            "gcloud storage rm -r gs://b/p",
+            "databricks fs rm -r dbfs:/x",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+        for command in ("coproc rm -rf build", "aws s3 ls <(coproc rm -rf build)"):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command), "delete", "unmeasured")
+
     def test_missing_and_explicit_temp_targets_pass(self):
         self.assert_allowed(self.invoke("rm -rf missing"))
         root = self.files("temp", 1)
@@ -1436,6 +1639,310 @@ class DestructiveGuardTests(HookCase):
         self.git("checkout", "-q", "--detach")
         self.assert_allowed(self.invoke("git reset --hard HEAD~1 # confirm-discard=1"))
 
+    def test_git_checkout_paths_require_discard_count(self):
+        self.init_repo()
+        command = "git checkout -- tracked.txt"
+        self.assert_allowed(self.invoke(command))
+        other = self.base / "other.txt"
+        other.write_text("initial\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-qm", "other file")
+        for path in (other, self.base / "tracked.txt"):
+            path.write_text("modified\n", encoding="utf-8")
+        result = self.invoke(command)
+        self.assert_count(result, "discard", 1)
+        self.assertIn("discards uncommitted changes in 1 tracked files", result.stderr)
+        self.assert_allowed(self.invoke(command + " # confirm-discard=1"))
+        for flag in (
+            "-q", "--quiet", "--progress", "--no-progress", "--overlay", "--no-overlay",
+            "--recurse-submodules", "--no-recurse-submodules", "--ignore-skip-worktree-bits",
+        ):
+            with self.subTest(flag=flag):
+                self.assert_count(self.invoke(f"git checkout {flag} -- tracked.txt"), "discard", 1)
+                self.assert_count(self.invoke(f"git checkout {flag} tracked.txt"), "discard", 1)
+        separator = "-" * 2
+        for flags in ("-f", "-qf", "-fq", "-f -q"):
+            with self.subTest(flags=flags):
+                forced_path = f"git checkout {flags} {separator} tracked.txt"
+                self.assert_count(self.invoke(forced_path), "discard", 1)
+                self.assert_allowed(self.invoke(forced_path + " # confirm-discard=1"))
+        self.assert_allowed(self.invoke("git checkout -qf"))
+        self.assert_count(self.invoke(f"git checkout {separator}force {separator} ."), "discard", 2)
+        self.assert_count(self.invoke("git checkout ."), "discard", 2)
+        self.assert_count(self.invoke("git checkout -q ."), "discard", 2)
+        self.assert_count(self.invoke("git checkout tracked.txt other.txt"), "discard", 2)
+        command = f'git -C "{self.base.as_posix()}" checkout -- tracked.txt'
+        self.assert_count(self.invoke(command, cwd=self.home), "discard", 1)
+
+    def test_git_checkout_tree_counts_staged_edits_and_branch_forms_pass(self):
+        self.init_repo()
+        self.commit("next")
+        (self.base / "tracked.txt").write_text("staged\n", encoding="utf-8")
+        self.git("add", "tracked.txt")
+        self.assert_allowed(self.invoke("git checkout -- tracked.txt"))
+        self.assert_allowed(self.invoke("git checkout -q -- tracked.txt"))
+        self.assert_count(self.invoke("git checkout HEAD~1 -- tracked.txt"), "discard", 1)
+        self.assert_count(self.invoke("git checkout -q HEAD~1 -- tracked.txt"), "discard", 1)
+        self.git("branch", "feat/x")
+        self.git("branch", "tracked.txt")
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        for command in (
+            "git checkout main", "git checkout -q main", "git checkout feat/x", "git checkout tracked.txt",
+            "git checkout -b feat/y", "git checkout -q -p -- tracked.txt",
+            "git checkout -B feat/y", "git checkout --orphan feat/y", "git checkout --detach main",
+            "git checkout -f", "git checkout -f main", "git checkout -p -- tracked.txt", "git checkout --patch -- tracked.txt",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+        for flag in ("--ours", "--theirs", "--merge", "--conflict=diff3"):
+            with self.subTest(flag=flag):
+                self.assert_count(self.invoke(f"git checkout {flag} -- tracked.txt"), "discard", 1)
+
+    def test_git_checkout_tree_without_separator_counts_path_discards(self):
+        self.init_repo()
+        other = self.base / "other.txt"
+        other.write_text("initial\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-qm", "other file")
+        self.git("branch", "feat/x")
+        for path in (other, self.base / "tracked.txt"):
+            path.write_text("modified\n", encoding="utf-8")
+        self.assert_count(self.invoke("git checkout HEAD tracked.txt"), "discard", 1)
+        self.git("add", "tracked.txt")
+        self.assert_count(self.invoke("git checkout HEAD~1 ."), "discard", 2)
+        self.assert_allowed(self.invoke("git checkout main"))
+        self.assert_allowed(self.invoke("git checkout main feat/x"))
+
+    def test_git_checkout_conflict_options_without_separator_count_discards(self):
+        self.init_repo()
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        for flag in ("--ours", "--theirs", "--merge", "-m", "--conflict=diff3"):
+            with self.subTest(flag=flag):
+                self.assert_count(self.invoke(f"git checkout {flag} tracked.txt"), "discard", 1)
+        self.assert_allowed(self.invoke("git checkout --merge main"))
+
+    def test_git_checkout_merge_alias_counts_paths_and_allows_branch_switches(self):
+        self.init_repo()
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        self.assert_count(self.invoke("git checkout -m -- tracked.txt"), "discard", 1)
+        self.assert_allowed(self.invoke("git checkout -m main"))
+
+    def test_git_checkout_pathspecs_without_separator_count_discards(self):
+        self.init_repo()
+        other = self.base / "other.txt"
+        other.write_text("initial\n", encoding="utf-8")
+        self.git("add", "other.txt")
+        self.git("commit", "-qm", "other file")
+        self.assert_allowed(self.invoke("git checkout '*.txt'"))
+        for path in (other, self.base / "tracked.txt"):
+            path.write_text("modified\n", encoding="utf-8")
+        for command in (
+            "git checkout '*.txt'", "git checkout HEAD '*.txt'", "git checkout '?????.txt' tracked.txt",
+            "git checkout '[ot]*.txt'", "git checkout ':(glob)*.txt'", "git checkout :/",
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command), "discard", 2)
+        self.assert_allowed(self.invoke("git checkout '*.py'"))
+        self.assert_count(self.invoke("git checkout ':(invalid)*.txt'"), "discard", "unmeasured")
+
+    def test_git_checkout_top_relative_pathspec_ignores_matching_commit_message(self):
+        self.init_repo()
+        self.commit("update tracked.txt")
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        with mock.patch("destructive_guard.resolves_to_commit") as resolve:
+            code, stderr = self.in_process("git checkout ':/tracked.txt'")
+        self.assertEqual(code, 2, stderr)
+        self.assertIn("confirm-discard=1", stderr)
+        resolve.assert_not_called()
+
+    def test_git_checkout_many_plain_operands_require_unmeasured(self):
+        from destructive_guard import git_run
+
+        self.init_repo()
+        self.files(count=13)
+        paths = " ".join(f"build/file{index}.txt" for index in range(13))
+        command = f"git checkout {paths}"
+        self.assert_count(self.invoke(command), "discard", "unmeasured")
+        with mock.patch("destructive_guard.git_run", wraps=git_run) as calls:
+            self.assertEqual(self.in_process(command + " # confirm-discard=unmeasured"), (0, ""))
+            self.assertLessEqual(calls.call_count, 1)
+
+    def test_git_restore_counts_worktree_edits(self):
+        self.init_repo()
+        self.commit("next")
+        self.assert_allowed(self.invoke("git restore tracked.txt"))
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        self.assert_count(self.invoke("git restore tracked.txt"), "discard", 1)
+        self.assert_count(self.invoke("git restore -q tracked.txt"), "discard", 1)
+        self.assert_count(self.invoke("git restore --staged --no-staged tracked.txt"), "discard", 1)
+        self.assert_allowed(self.invoke("git restore tracked.txt # confirm-discard=1"))
+        self.git("add", "tracked.txt")
+        for command in ("git restore --staged tracked.txt", "git restore -S tracked.txt", "git restore tracked.txt"):
+            self.assert_allowed(self.invoke(command))
+        for command in (
+            "git restore --staged --worktree tracked.txt", "git restore -SW tracked.txt",
+            "git restore --source=HEAD~1 tracked.txt", "git restore --source HEAD~1 tracked.txt",
+            "git restore -s HEAD~1 tracked.txt", "git restore -sHEAD~1 -- tracked.txt",
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command), "discard", 1)
+        self.assert_allowed(self.invoke("git restore -p -SW tracked.txt"))
+
+    def test_git_stash_drop_and_clear_require_entry_counts(self):
+        self.init_repo()
+        self.assert_allowed(self.invoke("git stash drop"))
+        self.assert_allowed(self.invoke("git stash clear"))
+        for index in range(2):
+            (self.base / "tracked.txt").write_text(f"stash {index}\n", encoding="utf-8")
+            self.git("stash", "push", "-q")
+            self.assert_count(self.invoke("git stash drop"), "drop", 1)
+        self.assert_count(self.invoke("git -P stash drop"), "drop", 1)
+        self.assert_count(self.invoke("git stash drop 'stash@{1}'"), "drop", 1)
+        self.assert_count(self.invoke("git stash clear"), "drop", 2)
+        self.assert_allowed(self.invoke("git stash clear # confirm-drop=2"))
+        for command in ("git stash", "git stash pop", "git stash list", "git stash apply", "git stash branch feat/x"):
+            self.assert_allowed(self.invoke(command))
+
+    def test_git_branch_force_counts_commits_left_behind(self):
+        self.init_repo()
+        self.git("checkout", "-qb", "feat/x")
+        self.commit("one")
+        self.commit("two")
+        self.git("checkout", "-q", "main")
+        for command in ("git branch -f feat/x main", "git branch --force feat/x main", "git branch -f feat/x"):
+            result = self.invoke(command)
+            self.assert_count(result, "drop", 2)
+            self.assertIn("leaves behind 2 commits", result.stderr)
+            self.assert_allowed(self.invoke(command + " # confirm-drop=2"))
+        for flags in ("-fm", "-fM", "-fc", "-fC", "-f --list", "-fa", "-fr"):
+            self.assert_allowed(self.invoke(f"git branch {flags} feat/x"))
+        self.assert_allowed(self.invoke("git branch -f newname main"))
+        self.git("branch", "retained", "feat/x")
+        self.assert_allowed(self.invoke("git branch -f feat/x main"))
+
+    def test_git_push_deletes_count_commits_found_nowhere_else(self):
+        self.force_push_fixture()
+        self.git("update-ref", "refs/remotes/origin/feat/x", "refs/remotes/origin/main")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        commands = ("git push origin --delete feat/x", "git push -d origin refs/heads/feat/x",
+                    "git push origin :feat/x", "git push origin +:feat/x")
+        for command in commands:
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "drop", 1)
+                self.assertNotIn("confirm-overwrite", result.stderr)
+                self.assertIn("deletes origin/feat/x, dropping 1 commits found nowhere else", result.stderr)
+                self.assert_allowed(self.invoke(command + " # confirm-drop=1"))
+        self.git("branch", "retained", "refs/remotes/origin/feat/x")
+        for command in commands:
+            self.assert_allowed(self.invoke(command))
+
+    def test_git_push_unknown_delete_prune_and_dry_run(self):
+        self.init_repo()
+        command = "git push origin :feat/x"
+        result = self.invoke(command)
+        self.assert_count(result, "drop", "new")
+        self.assertIn("git fetch origin", result.stderr)
+        self.assert_allowed(self.invoke(command + " # confirm-drop=new"))
+        for args in ("--prune origin", "--prune --all origin"):
+            result = self.invoke(f"git push {args}")
+            self.assert_count(result, "drop", "unmeasured")
+            self.assertIn("every branch on the remote without a local branch is deleted", result.stderr)
+        for args in ("origin --delete feat/x", "origin :feat/x", "origin +:feat/x", "--prune origin",
+                     "origin +main:main :feat/x"):
+            for flag in ("-n", "--dry-run"):
+                self.assert_allowed(self.invoke(f"git push {flag} {args}"))
+
+    def test_git_push_counts_forced_updates_and_deletes_independently(self):
+        self.force_push_fixture()
+        initial = self.git("rev-parse", "HEAD")
+        self.commit("deleted branch")
+        self.git("update-ref", "refs/remotes/origin/feat/x", "HEAD")
+        self.git("update-ref", "refs/heads/main", initial)
+        command = "git push origin +main:main :feat/x"
+        result = self.invoke(command)
+        self.assert_count(result, "overwrite", 1)
+        self.assert_count(result, "drop", 1)
+        self.assert_allowed(self.invoke(command + " # confirm-overwrite=1 confirm-drop=1"))
+
+    def test_git_push_counts_several_known_refs(self):
+        self.init_repo()
+        initial = self.git("rev-parse", "HEAD")
+        for branch in ("one", "two", "three"):
+            self.commit(branch)
+            self.git("update-ref", f"refs/remotes/origin/{branch}", "HEAD")
+        self.git("update-ref", "refs/heads/main", initial)
+        result = self.invoke("git push origin +main:one :two :three")
+        self.assert_count(result, "drop", 1)
+        self.assert_count(result, "overwrite", 1)
+        self.assert_count(self.invoke("git push origin :one :two :three"), "drop", 1)
+
+    def test_git_push_many_refs_require_unmeasured_without_per_ref_calls(self):
+        from destructive_guard import git_run
+
+        self.init_repo()
+        deletes = " ".join(f":feat/{index}" for index in range(12))
+        for refs, kinds in ((deletes + " :feat/12", ("drop",)),
+                            (deletes + " +main:main", ("drop", "overwrite"))):
+            command = f"git push origin {refs}"
+            with self.subTest(command=command), mock.patch("destructive_guard.git_run", wraps=git_run) as calls:
+                code, stderr = self.in_process(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn("# " + " ".join(f"confirm-{kind}=unmeasured" for kind in kinds), stderr)
+                self.assertLessEqual(calls.call_count, 1)
+
+    def test_git_push_branches_is_bulk_when_forced(self):
+        self.init_repo()
+        command = "git push --force origin --branches"
+        result = self.invoke(command)
+        self.assert_count(result, "overwrite", "unmeasured")
+        self.assertIn("every branch or tag on the remote can be rewritten", result.stderr)
+        self.assert_allowed(self.invoke(command + " # confirm-overwrite=unmeasured"))
+        self.assert_allowed(self.invoke("git push origin --branches"))
+
+    def test_git_force_push_accepts_remote_from_repo_option(self):
+        remote = self.force_push_fixture()
+        self.git("remote", "add", "elsewhere", str(remote))
+        self.git("update-ref", "refs/remotes/elsewhere/main", "HEAD")
+        self.git("branch", "--set-upstream-to", "elsewhere/main")
+        for command in (
+            "git push --repo=origin --force", "git push --repo origin -f",
+            "git push --repo=elsewhere --force origin main",
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", 1)
+                self.assertIn("overwrites 1 commits on origin/main", result.stderr)
+                self.assert_allowed(self.invoke(command + " # confirm-overwrite=1"))
+        self.assert_allowed(self.invoke("git push --repo= --force"))
+        result = self.invoke("git push --repo=origin --force main")
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("confirm-overwrite=new", result.stderr)
+
+    def test_git_new_discard_and_drop_forms_share_location_and_failure_rules(self):
+        self.assert_allowed(self.invoke("ssh acme 'git checkout main'"))
+        command = "ssh acme 'git checkout -- tracked.txt'"
+        self.assert_count(self.invoke(command), "discard", "unmeasured")
+        self.assert_allowed(self.invoke(command + " # confirm-discard=unmeasured"))
+        self.assert_count(self.invoke("ssh acme 'git restore tracked.txt'"), "discard", "unmeasured")
+        self.assert_allowed(self.invoke("git -C '$path' checkout -q main"))
+        self.assert_count(self.invoke("git -C '$path' checkout -q -- tracked.txt"), "discard", "unmeasured")
+        self.assert_count(self.invoke("git -C '$path' restore tracked.txt"), "discard", "unmeasured")
+        commands = (
+            ("git checkout -- tracked.txt", "discard"), ("git checkout HEAD -- tracked.txt", "discard"),
+            ("git restore tracked.txt", "discard"), ("git restore tracked.txt other.txt", "discard"),
+            ("git stash drop", "drop"), ("git stash clear", "drop"), ("git branch -f feat/x main", "drop"),
+            ("git push origin :feat/x", "drop"), ("git push --prune origin", "drop"),
+        )
+        for command, kind in commands:
+            with self.subTest(command=command):
+                with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(REPO)}):
+                    self.assert_allowed(self.invoke(command))
+                with mock.patch("subprocess.run", side_effect=OSError("unavailable")):
+                    code, stderr = self.in_process(command)
+                    self.assertEqual(code, 2, stderr)
+                    self.assertIn(f"confirm-{kind}=unmeasured", stderr)
+
     def test_git_branch_unique_and_merged_commits(self):
         self.init_repo()
         self.git("checkout", "-qb", "feat/x")
@@ -1484,7 +1991,33 @@ class DestructiveGuardTests(HookCase):
         self.assertIn("git fetch origin", result.stderr)
         self.assert_allowed(self.invoke(command + " # confirm-overwrite=new"))
         self.assert_count(self.invoke("git push --force"), "overwrite", "new")
-        self.assert_allowed(self.invoke("git push --force --delete origin feat/x"))
+        self.assert_count(self.invoke("git push --force --delete origin feat/x"), "drop", "new")
+
+    def test_git_redirections_are_not_operands(self):
+        self.force_push_fixture()
+        flag = "-" * 2
+        force = f"git push {flag}force origin main"
+        for suffix in ("", " 2>&1"):
+            result = self.invoke(force + suffix)
+            self.assert_count(result, "overwrite", 1)
+            self.assertIn("overwrites 1 commits on origin/main", result.stderr)
+            self.assertNotIn("origin/2>", result.stderr)
+
+        self.git("update-ref", "refs/remotes/origin/feat/x", "refs/remotes/origin/main")
+        self.git("update-ref", "-d", "refs/remotes/origin/main")
+        delete = f"git push origin {flag}delete feat/x"
+        for tool, suffix in (("Bash", ""), ("Bash", " 2>&1 | tail -1"), ("PowerShell", " 2>$null")):
+            with self.subTest(tool=tool, suffix=suffix):
+                result = self.invoke(delete + suffix, tool)
+                self.assert_count(result, "drop", 1)
+                self.assertIn("deletes origin/feat/x, dropping 1 commits found nowhere else", result.stderr)
+                self.assertNotIn("origin/2>", result.stderr)
+
+        path = self.base / "file"
+        path.write_text("staged\n", encoding="utf-8")
+        self.git("add", "file")
+        path.write_text("modified\n", encoding="utf-8")
+        self.assert_count(self.invoke(f"git checkout {flag} file > out.txt"), "discard", 1)
 
     def test_multiple_kinds_require_independent_tokens(self):
         self.init_repo()
@@ -1566,6 +2099,26 @@ class DestructiveGuardTests(HookCase):
             self.assertIn(f"--work-tree={work_tree}", call.args[2])
         self.assert_count(self.invoke(f'git --bare --git-dir="{git_dir}" reset --hard'), "discard", "unmeasured")
 
+    def test_git_global_options_before_restore(self):
+        from destructive_guard import git_arguments
+
+        self.init_repo()
+        (self.base / "tracked.txt").write_text("modified", encoding="utf-8")
+        flag = "-" * 2
+        for option in ("no-optional-locks", "no-advice", "no-lazy-fetch", "fixture-flag", "exec-path",
+                       "exec-path=/work/helpers", "html-path", "man-path", "info-path"):
+            with self.subTest(option=option):
+                self.assert_count(self.invoke(f"git {flag}{option} restore tracked.txt"), "discard", 1)
+        for separate in (True, False):
+            with self.subTest(separate=separate):
+                context = []
+                for option, value in (("config-env", "core.quotepath=FIXTURE_CONFIG"), ("attr-source", "HEAD")):
+                    context.extend([flag + option, value] if separate else [f"{flag}{option}={value}"])
+                context.extend(f"{flag}{option}" for option in ("glob-pathspecs", "noglob-pathspecs", "icase-pathspecs"))
+                args = ["restore", "tracked.txt"]
+                words = ["git", "-P", *context, f"{flag}super-prefix", "fixture/", *args]
+                self.assertEqual(git_arguments(words, self.base), (args, self.base, context))
+
     def test_shell_specific_commas_and_brace_expansion(self):
         self.files("a", 1)
         self.files("b", 2)
@@ -1597,6 +2150,45 @@ class DestructiveGuardTests(HookCase):
                 self.assert_allowed(self.invoke(command + f" # confirm-delete={count}", tool=tool))
         self.assert_count(self.invoke("cd $VAR; rm -rf build"), "delete", "unmeasured")
         self.assert_count(self.invoke("cd $VAR; cd one; rm -rf build"), "delete", "unmeasured")
+        self.assert_count(self.invoke("(cd one && rm -rf build); rm -rf build"), "delete", 4)
+        self.assert_count(self.invoke("time (cd one && rm -rf build); rm -rf build"), "delete", 4)
+
+    def test_pushed_directories_restore_the_previous_location(self):
+        self.files("big", 3)
+        self.files("small", 1)
+        for tool, command, count in (
+            ("Bash", "pushd big; ls; popd; rm -rf small", 1),
+            ("Bash", "pushd -- big; popd --; rm -rf small", 1),
+            ("Bash", "pushd big; pushd ../small; popd; rm -rf .", 3),
+            ("Bash", "pushd big; (popd); rm -rf .", 3),
+            ("PowerShell", "Push-Location big; Remove-Item -Recurse -Force .", 3),
+            ("PowerShell", "Push-Location -LiteralPath big; Pop-Location; Remove-Item -Recurse -Force small", 1),
+            ("Bash", "popd; rm -rf small", "unmeasured"),
+            ("Bash", "pushd big; pushd $VAR; popd; rm -rf small", "unmeasured"),
+            ("PowerShell", "Pop-Location; Remove-Item -Recurse -Force small", "unmeasured"),
+            ("PowerShell", "Push-Location big; Pop-Location -StackName fixture; Remove-Item -Recurse small", "unmeasured"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_count(self.invoke(command, tool=tool), "delete", count)
+                self.assert_allowed(self.invoke(command + f" # confirm-delete={count}", tool=tool))
+
+    def test_pushed_directories_ignore_redirection_arguments(self):
+        self.files("big", 3)
+        self.files("small", 1)
+        for tool, command, count in (
+            ("Bash", "pushd big > /dev/null; rm -rf .", 3),
+            ("Bash", "pushd big >/dev/null 2>&1; rm -rf .", 3),
+            ("Bash", "pushd big &>/dev/null; rm -rf .", 3),
+            ("Bash", "pushd big >>/dev/null 2>/dev/null; rm -rf .", 3),
+            ("Bash", "pushd big; popd > /dev/null; rm -rf small", 1),
+            ("PowerShell", "Push-Location big > $null; Remove-Item -Recurse -Force .", 3),
+            ("PowerShell", "Push-Location big *> $null; Remove-Item -Recurse -Force .", 3),
+            ("PowerShell", "Push-Location big; Pop-Location 2> $null; Remove-Item -Recurse small", 1),
+            ("Bash", 'pushd "" > /dev/null; rm -rf .', "unmeasured"),
+            ("PowerShell", "Push-Location -LiteralPath '' > $null; Remove-Item -Recurse .", "unmeasured"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_count(self.invoke(command, tool=tool), "delete", count)
 
     def test_background_ampersand_separates_bash_commands(self):
         from destructive_guard import segments
@@ -1848,6 +2440,827 @@ class DestructiveGuardTests(HookCase):
     def test_exception_fails_open(self):
         with mock.patch("destructive_guard.inspect_command", side_effect=RuntimeError("fixture")):
             self.assertEqual(self.in_process("rm -rf build"), (0, "destructive_guard: internal error RuntimeError\n"))
+
+
+class ShellReadTests(unittest.TestCase):
+    def test_unquoted_occurrences(self):
+        from shell_read import command_occurrences, without_heredocs
+
+        text = "echo 'rm -rf quoted' \"gh pr list\" # rm -rf comment\n(cat <<'EOF'\nrm -rf body\nEOF\n{gh pr list})"
+        def commands(source):
+            return [(hit.name, hit.line) for hit in command_occurrences(source, "Bash", {"rm", "gh"})]
+
+        self.assertEqual(commands(text), [("rm", "rm -rf body"), ("gh", "{gh pr list})")])
+        self.assertEqual(commands(without_heredocs(text)), [("gh", "{gh pr list})")])
+        self.assertEqual(commands(r'echo \" \rm -rf build'), [("rm", r'echo \" \rm -rf build')])
+
+    def test_arithmetic_shifts_are_not_heredoc_openers(self):
+        from shell_read import without_heredocs
+
+        arithmetic = "x=$((1 << (2)))\n((y = ((1 + 1)) << 3))\n"
+        document = "cat > note.md <<'DONE'\n"
+        unfinished = "cat > other.md <<'EOF'\ngh pr list"
+        text = arithmetic + document + "fixture\nDONE\n" + unfinished
+        self.assertEqual(without_heredocs(text), arithmetic + document + unfinished)
+
+    def test_invocations_filters_and_unwraps_xargs(self):
+        from shell_read import invocations
+
+        result = invocations('echo 3 | xargs -n 1 gh search issues "fixture title" | tail', "Bash", names={"gh"})
+        call, = result.calls
+        self.assertEqual(call.words, ["gh", "search", "issues", "fixture title"])
+        self.assertEqual(call.arguments, 'search issues "fixture title"')
+        self.assertEqual(result.unread, [])
+
+    def test_redirections_are_removed_from_words_only(self):
+        from shell_read import invocations
+
+        for tool, redirects in (
+            ("Bash", '2>err 3>>log 4>&2 &>both >out <input 5> "two words" >"file name"'),
+            ("PowerShell", '2>$null *>out 3>&1 4> "two words" 5>"file name"'),
+        ):
+            with self.subTest(tool=tool):
+                args = f'pr {redirects} list ">literal"'
+                call, = invocations(f"gh {args}", tool, names={"gh"}).calls
+                self.assertEqual(call.words, ["gh", "pr", "list", ">literal"])
+                self.assertEqual(call.arguments, args)
+        call, = invocations("xargs >out gh pr list", "Bash", names={"gh"}).calls
+        self.assertEqual(call.words, ["gh", "pr", "list"])
+        call, = invocations("(gh pr list>out)", "Bash", names={"gh"}).calls
+        self.assertEqual(call.arguments, "pr list>out")
+
+    def test_invocations(self):
+        from shell_read import invocations
+
+        for tool, command, expected in (
+            ("Bash", 'echo "fixture text" | cat', [("echo", '"fixture text"', False), ("cat", "", False)]),
+            ("Bash", "for x in a b; do echo $x; done", [("echo", "$x", False)]),
+            ("Bash", """bash -c 'echo "fixture text"'""",
+             [("bash", """-c 'echo "fixture text"'""", False), ("echo", '"fixture text"', False)]),
+            ("Bash", "X=$(echo fixture)", [("echo", "fixture", False)]),
+            ("Bash", "echo \x000\x00 $(printf fixture)",
+             [("echo", "\x000\x00 $(printf fixture)", False), ("printf", "fixture", False)]),
+            ("Bash", "echo `printf fixture`", [("echo", "`printf fixture`", False), ("printf", "fixture", False)]),
+            ("Bash", "ssh host 'echo fixture'", [("ssh", "host 'echo fixture'", False), ("echo", "fixture", True)]),
+            ("Bash", "cat <<EOF\necho fixture\nEOF\nprintf done", [("cat", "<<EOF", False), ("printf", "done", False)]),
+            ("Bash", 'timeout 30 echo "$(printf fixture)"',
+             [("echo", '"$(printf fixture)"', False), ("printf", "fixture", False)]),
+            ("PowerShell", '$x = Write-Output "fixture text"', [("write-output", '"fixture text"', False)]),
+        ):
+            with self.subTest(tool=tool, command=command):
+                calls = invocations(command, tool).calls
+                self.assertEqual([(call.words[0], call.arguments, call.remote) for call in calls], expected)
+        result = invocations('X=fixture timeout 30 echo ok # fixture comment', "Bash")
+        call, = result.calls
+        self.assertEqual(call.prefix_assignments, ["X=fixture"])
+        self.assertEqual(result.comments, [" fixture comment"])
+
+    def test_comment_override(self):
+        from _common import comment_override
+
+        comments = ["other: fixture", "  fixture-ok:   ", "\tfixture-ok: first  ", "fixture-ok: second"]
+        self.assertEqual(comment_override(comments, "fixture-ok"), "first")
+        self.assertIsNone(comment_override(comments[:2], "fixture-ok"))
+
+    def test_installed_tool(self):
+        from _common import installed_tool
+
+        with tempfile.TemporaryDirectory(dir=REPO) as directory:
+            home = Path(directory).resolve()
+            local = home / ".claude" / "local"
+            local.mkdir(parents=True)
+            record = local / "installed.json"
+            folder = home / "fixture install"
+            relative = "tools/fixture.py"
+            target = folder / relative
+            self.assertIsNone(installed_tool(home, relative))
+            record.write_text(json.dumps({"folder": "fixture install"}), encoding="utf-8")
+            self.assertIsNone(installed_tool(home, relative))
+            record.write_text(json.dumps({"folder": str(folder)}), encoding="utf-8")
+            self.assertIsNone(installed_tool(home, relative))
+            target.parent.mkdir(parents=True)
+            target.touch()
+            self.assertEqual(installed_tool(home, relative), target.as_posix())
+
+
+class GhAccountGuardTests(HookCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.home))).resolve()
+        local = self.home / ".claude" / "local"
+        local.mkdir(parents=True)
+        self.machine = local / "machine.json"
+        self.machine.write_text(json.dumps({"gh_accounts": {"default": "fixture-login"}}), encoding="utf-8")
+        self.folder = self.home / "fixture install"
+        self.record = local / "installed.json"
+        self.record.write_text(json.dumps({"folder": str(self.folder)}), encoding="utf-8")
+        self.ghx = self.folder / "tools" / "ghx.py"
+        self.ghx.parent.mkdir(parents=True)
+        self.ghx.touch()
+        self.log = self.home / ".claude" / "plain-gh-log.jsonl"
+
+    def invoke(self, command=None, tool="Bash", raw=None):
+        return self.run_hook("command_guard.py", {
+            "tool_name": tool, "tool_input": {"command": command}, "cwd": "/work/alpha",
+        }, raw=raw)
+
+    def assert_silent(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def assert_refused(self, result, *arguments, auth_switch=False):
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("gh-account-guard: blocked a plain gh call."))
+        self.assertEqual(result.stderr.count("Run instead:\n"), int(bool(arguments)))
+        self.assertEqual(
+            [line for line in result.stderr.splitlines() if line.startswith("  python ")],
+            [f'  python "{self.ghx.as_posix()}" {argument}' for argument in arguments],
+        )
+        if auth_switch:
+            flag = "-" * 2
+            message = (
+                "gh auth switch changes the active account for every session on this machine. Do not switch; "
+                f'run the gh command you need as python "{self.ghx.as_posix()}" {flag}user <login> <gh arguments>.'
+            )
+            self.assertEqual(result.stderr.count(message), 1)
+            self.assertEqual(result.stderr.splitlines()[-2], message)
+
+    def test_refused_calls(self):
+        flag = "-" * 2
+        for command, arguments in (
+            (f"gh pr create {flag}fill", f"pr create {flag}fill"),
+            ("gh.exe api repos/x/y", "api repos/x/y"),
+            ("cd /work/alpha && gh pr view 3 | tail -1", "pr view 3"),
+            (f"X=$(gh pr view 3 {flag}json state)", f"pr view 3 {flag}json state"),
+            ("echo `gh pr view 3`", "pr view 3"),
+            ("if gh pr checks 3; then echo ok; fi", "pr checks 3"),
+            ("while gh pr checks 3; do echo ok; done", "pr checks 3"),
+            ("until gh pr checks 3; do echo ok; done", "pr checks 3"),
+            ("for n in 3 4; do gh pr merge $n; done", "pr merge $n"),
+            ("timeout 30 gh pr checks 3", "pr checks 3"),
+            ("timeout -k 5 30 gh pr checks 3", "pr checks 3"),
+            (
+                f"timeout -s TERM {flag}kill-after=5 {flag}signal=TERM {flag}foreground "
+                f"{flag}preserve-status -v 30 gh pr checks 3",
+                "pr checks 3",
+            ),
+            ('bash -c "gh pr list"', "pr list"),
+            ("echo 3 | xargs gh pr view", "pr view"),
+            ('echo 3 | xargs gh search issues "fixture title"', 'search issues "fixture title"'),
+            (f'gh  pr create {flag}title "fixture title"', f'pr create {flag}title "fixture title"'),
+            ('echo "<<TOKEN"\ngh pr list', "pr list"),
+            ("cat <<EOF\ngh pr create\nEOF\ngh pr list", "pr list"),
+            ("RESULT=$(echo fixture) gh pr list", "pr list"),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), arguments)
+
+    def test_auth_switch_is_refused(self):
+        flag = "-" * 2
+        switch = f"gh auth switch {flag}user fixture-login"
+        create = f"pr create {flag}fill"
+        for command, arguments in (
+            ("gh auth switch", ()),
+            (switch, ()),
+            (f"{switch}; gh {create}", (create,)),
+            (f"{switch}; gh {create}; gh auth switch", (create,)),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), *arguments, auth_switch=True)
+
+    def test_powershell_assignments(self):
+        arguments = f"pr view 3 {'-' * 2}json state"
+        for assignment in ("$s = ", "$s=", "$script:s = ", "$env:RESULT= "):
+            with self.subTest(assignment=assignment):
+                result = self.invoke(f"{assignment}gh {arguments} | ConvertFrom-Json", "PowerShell")
+                self.assert_refused(result, arguments)
+        self.assert_silent(self.invoke("$s = Get-Date", "PowerShell"))
+        self.assert_refused(self.invoke('$env:GH_TOKEN = "abc"; gh api user', "PowerShell"), "api user")
+
+    def test_literal_substitution_marker_is_ordinary_text(self):
+        for command in ("gh pr list; echo \x000\x00", "gh pr list; echo \x000\x00 $(echo fixture)"):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_refused(result, "pr list")
+                self.assertNotIn("internal error", result.stderr)
+
+    def test_bash_case_arms(self):
+        self.assert_refused(self.invoke("case $x in a) gh pr list ;; esac"), "pr list")
+        self.assert_silent(self.invoke("case $x in a) echo ok ;; esac"))
+
+    def test_powershell_conditional(self):
+        self.assert_refused(self.invoke("if (Test-Path build) { gh pr list }", "PowerShell"), "pr list")
+        self.assert_silent(self.invoke("if (Test-Path build) { Get-ChildItem build }", "PowerShell"))
+
+    def test_wrapper_commands_and_unread_occurrences(self):
+        for tool, command in (
+            ("Bash", "(cd /work/alpha && gh pr list)"),
+            ("Bash", "time (gh pr list)"),
+            ("Bash", "f() { gh pr list; }; f"),
+            ("PowerShell", "if ($x) { echo a } else { gh pr list }"),
+            ("Bash", "coproc gh pr list"),
+            ("Bash", "docker run gh pr list"),
+            ("Bash", "xargs echo gh pr list"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_refused(self.invoke(command, tool), "pr list")
+        for command in (
+            "echo gh pr list", "grep gh notes.txt", "which gh", "cat gh.txt", "ls (gh.txt)",
+            "coproc gh auth status", "coproc gh help", "coproc GH_TOKEN=fixture gh pr list",
+            "GH_TOKEN=fixture coproc gh pr list", "ssh host gh pr list",
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+        self.assert_refused(
+            self.invoke("xargs -P $(gh issue list) echo gh pr list; gh run list"),
+            "issue list", "pr list", "run list",
+        )
+
+    def test_unread_gh_distinguishes_commands_from_operands(self):
+        flag = "-" * 2
+        for tool, command in (
+            ("Bash", "brew install gh jq"),
+            ("Bash", "apt install gh jq"),
+            ("Bash", "git -C /src/gh status"),
+            ("Bash", "ls tools/gh -la"),
+            ("Bash", "which gh"),
+            ("Bash", f"python /work/fixture/tools/ghx.py pr list -R owner/gh {flag}json number"),
+            ("Bash", f"python tools/ghx.py pr list -R gh {flag}json number"),
+            ("PowerShell", "scoop install gh git"),
+            ("PowerShell", "winget install gh git"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_silent(self.invoke(command, tool))
+        for command, replacement in (
+            ("gh pr list", "pr list"),
+            (r"find . -name x -exec gh pr view {} \;", r"pr view {} \;"),
+            (r"find . -name x -execdir ./tools/gh pr view {} \;", r"pr view {} \;"),
+            ("echo 1 | xargs gh pr view", "pr view"),
+            ("sudo gh pr list", "pr list"),
+            ("fixture-wrapper gh pr list", "pr list"),
+            ("fixture-wrapper -v gh pr list", "pr list"),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), replacement)
+
+    def test_gh_calls_after_arithmetic_or_unterminated_heredoc(self):
+        for command, arguments in (
+            ("x=$((1 << 2))\ngh pr list", "pr list"),
+            ("(( y = 1 << 3 ))\ngh pr merge 5", "pr merge 5"),
+            ("cat > note.md <<'EOF'\ngh pr list", "pr list"),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), arguments)
+        self.assert_silent(self.invoke("cat > note.md <<'EOF'\nrun gh pr list later\nEOF"))
+
+    def test_multiple_calls_in_order(self):
+        self.assert_refused(self.invoke("gh pr list; gh run list", "PowerShell"), "pr list", "run list")
+        self.assert_refused(self.invoke("gh pr list 2>&1"), "pr list 2>&1")
+        self.assert_refused(
+            self.invoke('echo "$(echo $(gh pr view 3); gh issue list)" && gh run list'),
+            "pr view 3", "issue list", "run list",
+        )
+        self.assert_refused(
+            self.invoke('bash -c "$(gh issue list); gh pr view $(echo 3)"'),
+            "issue list", "pr view $(echo 3)",
+        )
+        self.assert_refused(self.invoke("RESULT=$(gh issue list) gh pr list"), "issue list", "pr list")
+        self.assert_refused(self.invoke('$env:GH_TOKEN = "fixture"; gh pr list', "PowerShell"), "pr list")
+        arguments = [f"pr view {number}" for number in range(25)]
+        self.assert_refused(self.invoke("; ".join(f"gh {argument}" for argument in arguments)), *arguments)
+
+    def test_allowed_calls(self):
+        flag = "-" * 2
+        for command in (
+            "python tools/ghx.py pr create", "gh", "gh auth", "gh auth status",
+            f"gh auth token {flag}user fixture-login", "gh auth login", "gh auth logout",
+            "gh auth refresh", "gh auth setup-git", f"gh auth switch {flag}help",
+            f"gh {flag}version", f"gh pr create {flag}help", "timeout 30 git status",
+            'echo "gh pr create"', 'grep "gh pr" notes.txt', 'git commit -m "use gh pr view"',
+            "echo '$(gh pr create)'", "cat <<EOF\ngh pr create\nEOF",
+            "cat <<-'EOF'\n\tgh pr create\n\tEOF", "ssh host 'gh pr list'", "wsl -e gh pr list",
+            "GH_TOKEN=abc gh api user", "OTHER=fixture GITHUB_TOKEN=abc gh api user",  # gitleaks:allow
+            "GH_ENTERPRISE_TOKEN=abc gh api user", "GITHUB_ENTERPRISE_TOKEN=abc gh api user",
+            "echo fixture", "# $(gh pr create)",
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+
+    def test_ignored_payloads(self):
+        self.assert_silent(self.invoke("gh pr create", "Write"))
+        for raw in ("", "{}", "[]", "not json", '{"tool_name": "Bash", "tool_input": {"command": 3}}'):
+            with self.subTest(raw=raw):
+                self.assert_silent(self.invoke(raw=raw))
+
+    def test_override_logs_one_row(self):
+        flag = "-" * 2
+        switch = f"auth switch {flag}user fixture-login"
+        create = f'pr create {flag}title "fixture title"'
+        cases = (
+            ("gh pr list # plain-gh-ok: fixture", ["pr list"], "fixture"),
+            ("gh pr list #plain-gh-ok: fixture", ["pr list"], "fixture"),
+            (f"gh {switch} # plain-gh-ok: clone before the repo exists", [switch], "clone before the repo exists"),
+            (f"gh {switch}; gh {create} # plain-gh-ok: fixture", [switch, create], "fixture"),
+        )
+        for count, (command, calls, reason) in enumerate(cases, 1):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+                lines = self.log.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), count)
+                row = json.loads(lines[-1])
+                self.assertEqual(set(row), {"timestamp", "cwd", "reason", "calls"})
+                self.assertEqual(row["cwd"], "/work/alpha")
+                self.assertEqual(row["reason"], reason)
+                self.assertEqual(row["calls"], calls)
+                self.assertTrue(row["timestamp"])
+
+    def test_override_log_omits_other_statements(self):
+        command = "export FIXTURE_VALUE=abc; gh pr list # plain-gh-ok: fixture"
+        self.assert_silent(self.invoke(command))
+        log = self.log.read_text(encoding="utf-8")
+        self.assertEqual(json.loads(log)["calls"], ["pr list"])
+        self.assertNotIn("FIXTURE_VALUE", log)
+
+    def test_override_without_refusal_is_not_logged(self):
+        command = "echo done # plain-gh-ok: reason"
+        self.assert_silent(self.invoke(command))
+        self.assertFalse(self.log.exists())
+
+    def test_empty_or_quoted_override_is_refused(self):
+        self.assert_refused(self.invoke("gh pr list # plain-gh-ok:   "), "pr list")
+        self.assert_refused(self.invoke('gh pr list; echo "# plain-gh-ok: fixture"'), "pr list")
+        self.assert_refused(self.invoke("gh pr create # never write plain-gh-ok: unless needed"), "pr create")
+        self.assertFalse(self.log.exists())
+
+    def test_log_write_failure_still_allows(self):
+        self.log.mkdir()
+        self.assert_silent(self.invoke("gh pr list # plain-gh-ok: fixture"))
+
+    def test_no_account_routing(self):
+        for machine in ({}, {"gh_accounts": {}}, {"gh_accounts": ["fixture-login"]}):
+            with self.subTest(machine=machine):
+                self.machine.write_text(json.dumps(machine), encoding="utf-8")
+                self.assert_silent(self.invoke("gh pr list"))
+
+    def test_no_installed_wrapper(self):
+        self.record.unlink()
+        self.assert_silent(self.invoke("gh pr list"))
+        for record in ("not json", "[]", '{"folder": "relative"}', json.dumps({"folder": str(self.home)})):
+            with self.subTest(record=record):
+                self.record.write_text(record, encoding="utf-8")
+                self.assert_silent(self.invoke("gh pr list"))
+
+
+class InstalledCommandGuardCase(HookCase):
+    tools = ()
+
+    def setUp(self):
+        self.configure(self.tools)
+
+    def configure(self, tools):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory(dir=self.home))).resolve()
+        local = self.home / ".claude" / "local"
+        local.mkdir(parents=True)
+        self.folder = self.home / "fixture install"
+        (self.folder / "tools").mkdir(parents=True)
+        (local / "installed.json").write_text(json.dumps({"folder": str(self.folder)}), encoding="utf-8")
+        for name in tools:
+            (self.folder / "tools" / name).touch()
+
+    def invoke(self, command, tool="Bash"):
+        return self.run_hook("command_guard.py", {
+            "tool_name": tool, "tool_input": {"command": command}, "cwd": "/work/alpha",
+        })
+
+    def assert_silent(self, result):
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+
+    def assert_override_log(self, name, reason, calls):
+        path = self.home / ".claude" / name
+        row, = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(set(row), {"timestamp", "cwd", "reason", "calls"})
+        self.assertTrue(row["timestamp"])
+        self.assertEqual((row["cwd"], row["reason"], row["calls"]), ("/work/alpha", reason, calls))
+
+
+class CommandGuardTests(InstalledCommandGuardCase):
+    tools = ("ghx.py", "codex_run.py")
+
+    def test_combines_refusals_in_policy_order(self):
+        (self.home / ".claude" / "local" / "machine.json").write_text(
+            json.dumps({"gh_accounts": {"default": "fixture-login"}}), encoding="utf-8",
+        )
+        flag = "-" * 2
+        command = f"gh pr list; codex exec {flag}sandbox workspace-write -"
+        result = self.invoke(command)
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        github, codex = result.stderr.split("\n\n")
+        self.assertTrue(github.startswith("gh-account-guard:"))
+        self.assertTrue(codex.startswith("codex-run-guard:"))
+        self.assertIn(f'"{(self.folder / "tools" / "ghx.py").as_posix()}" pr list', github)
+        self.assertIn(f'"{(self.folder / "tools" / "codex_run.py").as_posix()}" exec', codex)
+
+        result = self.invoke(command + " # plain-gh-ok: fixture")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("codex-run-guard:"))
+        self.assert_override_log("plain-gh-log.jsonl", "fixture", ["pr list"])
+
+    def test_no_candidate_is_silent(self):
+        self.assert_silent(self.invoke("git status; echo done"))
+
+    def test_imports_only_the_matching_policy(self):
+        payload = {"tool_name": "Bash", "tool_input": {"command": "gh pr list"}}
+        script = (
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import command_guard\n"
+            "status = command_guard.main()\n"
+            "print(json.dumps([name for name, _ in command_guard.POLICIES if name in sys.modules]))\n"
+            "raise SystemExit(status)\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script, str(HOOK_DIR)],
+            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+            env=dict(os.environ, CLAUDE_HOOKS_HOME=str(self.home)), timeout=scaled(10), check=False,
+        )
+        self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
+        self.assertEqual(json.loads(result.stdout), ["gh_account_guard"])
+
+    def test_browser_names_match_dispatch_patterns(self):
+        from browser_guard import BROWSERS
+        from command_guard import CANDIDATE, POLICIES
+
+        browser_pattern = dict(POLICIES)["browser_guard"]
+        for name in sorted(BROWSERS):
+            with self.subTest(name=name):
+                self.assertIsNotNone(CANDIDATE.search(name))
+                self.assertIsNotNone(browser_pattern.search(name))
+
+    def test_policy_error_fails_open(self):
+        from command_guard import run_policies
+
+        with mock.patch("gh_account_guard.check", side_effect=ValueError), mock.patch("sys.stderr", new_callable=io.StringIO) as errors:
+            result = run_policies("gh pr list", "Bash", {}, self.home)
+        self.assertEqual(result, 0)
+        self.assertEqual(errors.getvalue(), "command_guard: gh_account_guard internal error ValueError\n")
+
+    def test_malformed_payloads_are_silent(self):
+        for raw in ("", "not json", "[]", "{}", '{"tool_name": "Write"}',
+                    '{"tool_name": "Bash", "tool_input": {"command": 42}}',
+                    '{"tool_name": "PowerShell", "tool_input": []}'):
+            with self.subTest(raw=raw):
+                self.assert_silent(self.run_hook("command_guard.py", raw=raw))
+
+
+class CodexRunGuardTests(InstalledCommandGuardCase):
+    tools = ("codex_run.py",)
+
+    def assert_refused(self, result, *kinds):
+        flag = "-" * 2
+        wrapper = (self.folder / "tools" / "codex_run.py").as_posix()
+        replacements = {
+            "exec": f'  python "{wrapper}" exec {flag}repo <repo> {flag}prompt <brief file> {flag}out <report file> {flag}log <log file>',
+            "resume": (
+                f'  python "{wrapper}" resume <session id, or {flag}last> {flag}prompt <file> {flag}out <file> '
+                f"{flag}log <file>   (run it from the task's worktree; resume has no {flag}repo)"
+            ),
+        }
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("codex-run-guard: blocked a direct codex exec."))
+        self.assertEqual([line for line in result.stderr.splitlines() if line.startswith("  python ")],
+                         [replacements[kind] for kind in kinds])
+        self.assertIn("# raw-codex-ok: <reason>", result.stderr)
+
+    def test_resume_after_arithmetic_shift(self):
+        flag = "-" * 2
+        self.assert_refused(self.invoke(f"echo $((1<<2))\ncodex exec resume {flag}last"), "resume")
+
+    def test_write_sandbox_calls(self):
+        flag = "-" * 2
+        for tool, command in (
+            ("Bash", f"codex exec - -C /work/alpha -m fixture-model {flag}sandbox workspace-write {flag}output-last-message out.md < brief.md"),
+            ("Bash", f'codex exec {flag}full-auto "do it"'),
+            ("Bash", 'codex exec -c sandbox_mode="workspace-write" -'),
+            ("Bash", "codex -m fixture-model exec -s danger-full-access -"),
+            ("Bash", f"timeout 600 codex exec {flag}sandbox workspace-write -"),
+            ("PowerShell", f'codex exec {flag}sandbox workspace-write - ; "exit $LASTEXITCODE"'),
+            ("Bash", f"coproc codex exec {flag}full-auto x"),
+            ("Bash", f"codex.exe e {flag}sandbox=workspace-write -"),
+            ("Bash", f"codex.cmd {flag}model=fixture-model exec -s=danger-full-access -"),
+            ("PowerShell", f"codex.ps1 exec {flag}config 'sandbox_mode = \"workspace-write\"' -"),
+            ("Bash", f"codex exec {flag}dangerously-bypass-approvals-and-sandbox -"),
+            ("Bash", f"codex exec {flag}yolo -"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_refused(self.invoke(command, tool), "exec")
+
+    def test_resume_calls(self):
+        flag = "-" * 2
+        for command in (
+            f"codex exec resume {flag}last - < fix.md",
+            'codex exec resume 0123-abcd -c sandbox_mode="workspace-write" -',
+            f'codex exec {flag}json -o out.md resume {flag}last "fix"',
+            f"codex exec {flag}output-last-message out.md resume 0123-abcd -",
+            f"codex exec {flag}color never {flag}output-schema schema.json {flag}add-dir src resume {flag}last",
+            f"codex exec {flag}fixture-option value resume {flag}last -",
+            f"codex {flag}enable foo exec resume {flag}last",
+            f"codex exec {flag}disable a {flag}enable b resume {flag}last",
+            f"codex exec {flag}remote fixture {flag}remote-auth-token-env FIXTURE_TOKEN resume {flag}last",
+            f"codex exec {flag}local-provider fixture {flag}thread-source x {flag}cyber-access-program fixture resume 0123",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), "resume")
+        self.assert_refused(
+            self.invoke(f"codex exec {flag}full-auto -; codex exec resume {flag}last; codex exec -s workspace-write -"),
+            "exec", "resume",
+        )
+
+    def test_allowed_calls(self):
+        flag = "-" * 2
+        for command in (
+            f'codex exec {flag}skip-git-repo-check -m fixture-model "reply pong"',
+            f'codex exec {flag}skip-git-repo-check -m fixture-model "resume the story"',
+            f"codex exec {flag}sandbox read-only -", "codex exec", "codex", "codex login",
+            f"codex exec {flag}enable foo {flag}sandbox read-only - < review.md",
+            "codex logout", "codex resume", "codex mcp", "codex apply", "codex completion", "codex debug",
+            f"codex {flag}version", f"codex exec {flag}help", f"codex exec {flag}full-auto -h",
+            f"python tools/codex_run.py exec {flag}repo . {flag}prompt b.md {flag}out o.md {flag}log l.log",
+            f"ssh host 'codex exec {flag}full-auto x'", f"wsl -e codex exec {flag}full-auto x",
+            f'echo "codex exec {flag}full-auto"', 'grep -n "codex exec" notes.md',
+            f"cat > notes.md <<'EOF'\ncodex exec {flag}full-auto x\nEOF",
+            f"codex.txt exec {flag}full-auto -",
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+
+    def test_override_logs_only_refused_arguments(self):
+        flag = "-" * 2
+        arguments = f"exec {flag}full-auto -"
+        self.assert_silent(self.invoke("codex login # raw-codex-ok: fixture"))
+        self.assertFalse((self.home / ".claude" / "raw-codex-log.jsonl").exists())
+        self.assert_silent(self.invoke(f"printf ready; codex {arguments} # raw-codex-ok: fixture"))
+        self.assert_override_log("raw-codex-log.jsonl", "fixture", [arguments])
+        self.assert_refused(self.invoke(f"codex {arguments} # raw-codex-ok:    "), "exec")
+
+    def test_without_installed_runner(self):
+        self.configure(())
+        self.assert_silent(self.invoke("codex exec -s workspace-write -"))
+
+
+class BrowserGuardTests(InstalledCommandGuardCase):
+    tools = ("render_design.py",)
+    flags = tuple("-" * 2 + name for name in (
+        "disable-extensions", "disable-default-apps", "disable-component-update",
+        "disable-component-extensions-with-background-pages", "user-data-dir",
+    ))
+
+    def assert_refused(self, result, missing):
+        wrapper = (self.folder / "tools" / "render_design.py").as_posix()
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("browser-guard: blocked a hand-started headless browser."))
+        self.assertIn(f'  python "{wrapper}" <file or URL> {"-" * 2}out <folder>', result.stderr)
+        self.assertIn("Missing here: " + " ".join(missing) + "\n", result.stderr)
+        self.assertIn("# raw-browser-ok: <reason>", result.stderr)
+
+    def test_incomplete_launches(self):
+        flag = "-" * 2
+        for tool, command, missing in (
+            ("Bash", f'"/c/Program Files/Google/Chrome/Application/chrome.exe" {flag}headless {flag}disable-gpu {flag}print-to-pdf=out.pdf page.html', self.flags),
+            ("PowerShell", r'$chrome = "C:\Program Files\Google\Chrome\Application\chrome.exe"; '
+             f'& $chrome {flag}headless=new {flag}print-to-pdf="$pdf" "file:///work/alpha/page.html"', self.flags),
+            ("PowerShell", f"Start-Process msedge -ArgumentList '{flag}headless','{flag}screenshot=shot.png','https://example.test'", self.flags),
+            ("Bash", f"google-chrome {flag}headless {flag}dump-dom https://example.test", self.flags),
+            ("Bash", f"chromium {flag}remote-debugging-port=9222 {flag}user-data-dir=/tmp/x", self.flags[:-1]),
+            ("Bash", f'"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" {flag}headless {flag}screenshot', self.flags),
+            ("Bash", rf"/Applications/Microsoft\ Edge.app/Contents/MacOS/Microsoft\ Edge {flag}headless", self.flags),
+            ("Bash", f"coproc chromium-browser {flag}dump-dom https://example.test", self.flags),
+            ("Bash", f"msedge {flag}headless {' '.join(self.flags[:-1])}", self.flags[-1:]),
+            ("Bash", f"msedge {flag}headless {' '.join(self.flags)}", self.flags[-1:]),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_refused(self.invoke(command, tool), missing)
+
+    def test_allowed_calls(self):
+        flag = "-" * 2
+        flags = " ".join(self.flags[:-1])
+        for tool, command in (
+            ("Bash", f'"/c/Program Files/Google/Chrome/Application/chrome.exe" {flag}headless {flags} {flag}user-data-dir=/tmp/x'),
+            ("PowerShell", f"Start-Process msedge -ArgumentList '{flag}headless',"
+             + ",".join(f"'{word}'" for word in (*self.flags[:-1], f"{flag}user-data-dir=profile"))),
+            ("Bash", "chrome.exe https://example.test"),
+            ("PowerShell", "start msedge https://example.test"),
+            ("Bash", f"python tools/render_design.py page.html {flag}out shots {flag}pdf"),
+            ("Bash", "npx playwright test"),
+            ("Bash", f'echo "chrome.exe {flag}headless"'),
+            ("Bash", f'grep -rn "chrome.exe {flag}headless" docs'),
+            ("Bash", f"cat chrome {flag}headless"),
+            ("Bash", f"sed chrome {flag}headless"),
+            ("Bash", f"git log chrome {flag}headless"),
+            ("Bash", f"ssh host 'google-chrome {flag}headless {flag}dump-dom https://example.test'"),
+            ("Bash", f"node script.js {flag}headless"),
+            ("Bash", f"cat > notes.md <<'EOF'\nchrome {flag}headless\nEOF"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_silent(self.invoke(command, tool))
+
+    def test_launches_require_their_own_flags(self):
+        flag = "-" * 2
+        safety = " ".join(self.flags[:-1]) + f" {self.flags[-1]}=/tmp/profile"
+        unsafe = f"chrome {flag}headless {flag}print-to-pdf=o.pdf x.html"
+        self.assert_refused(self.invoke(f"chrome {safety}; {unsafe}"), self.flags)
+        self.assert_silent(self.invoke(f"chrome {flag}headless {safety}; {unsafe} {safety}"))
+        self.assert_refused(self.invoke(f'CHROME=chrome; OPTIONS="{safety}"; "$CHROME" {flag}headless'), self.flags)
+
+    def test_launcher_targets_and_test_runners(self):
+        flag = "-" * 2
+        for tool, command in (
+            ("Bash", f"nohup pytest {flag}headless {flag}browser chrome"),
+            ("Bash", f"npx cypress run {flag}headless {flag}browser chrome"),
+            ("Bash", f"python helper.py {flag}headless {flag}browser msedge"),
+            ("Bash", f'"$program" {flag}headless; pytest {flag}browser chrome'),
+            ("Bash", f'"$program" {flag}headless; pytest {flag}browser=/fixture/chrome'),
+            ("PowerShell", f"Start-Process -FilePath pytest -ArgumentList '{flag}headless','{flag}browser','chrome'"),
+            ("PowerShell", f"Start-Process -WorkingDirectory chrome pytest -ArgumentList '{flag}headless'"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_silent(self.invoke(command, tool))
+        for tool, command in (
+            ("Bash", f"nohup google-chrome {flag}headless {flag}dump-dom https://example.test &"),
+            ("PowerShell", f"Start-Process -FilePath msedge -ArgumentList '{flag}headless'"),
+            ("Bash", f"open -a 'Google Chrome' {flag}args {flag}headless"),
+            ("Bash", f"open {flag}headless chrome"),
+            ("Bash", f"python helper.py {flag}out render_design.py; google-chrome {flag}headless {flag}dump-dom https://example.test"),
+        ):
+            with self.subTest(tool=tool, command=command):
+                self.assert_refused(self.invoke(command, tool), self.flags)
+
+    def test_browser_fallback_checks_arguments_after_the_name(self):
+        flag = "-" * 2
+        command = rf'find . -name "*.html" -exec chrome {flag}headless {flag}print-to-pdf=o.pdf {{}} \;'
+        self.assert_refused(self.invoke(command), self.flags)
+        for command in (
+            "find . -name chrome -print",
+            f"ls chrome {flag}headless-notes.txt",
+            f"nohup pytest {flag}browser chrome {flag}headless",
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+
+    def test_launcher_positional_target_after_parameter_values(self):
+        flag = "-" * 2
+        for arguments in (
+            f"'{flag}headless','{flag}remote-debugging-port=9222'",
+            f"'{flag}headless', '{flag}remote-debugging-port=9222'",
+            f"@( '{flag}headless', '{flag}remote-debugging-port=9222' )",
+        ):
+            with self.subTest(arguments=arguments):
+                command = f"Start-Process -WorkingDirectory fixture -ArgumentList {arguments} chrome"
+                self.assert_refused(self.invoke(command, "PowerShell"), self.flags)
+        self.assert_silent(self.invoke("Start-Process -ArgumentList 'a','b' notepad", "PowerShell"))
+        self.assert_silent(self.invoke(
+            f"Start-Process -ArgumentList '{flag}headless' -FilePath notepad chrome", "PowerShell",
+        ))
+        self.assert_refused(self.invoke(
+            f"Start-Process -Args '{flag}headless','{flag}print-to-pdf=o.pdf' chrome", "PowerShell",
+        ), self.flags)
+        self.assert_silent(self.invoke("Start-Process -Args 'a','b' notepad", "PowerShell"))
+        self.assert_refused(self.invoke(
+            f"Start-Process -AR '{flag}headless' -FiLe chrome", "PowerShell",
+        ), self.flags)
+        self.assert_silent(self.invoke(
+            f"Start-Process -Arg '{flag}headless' -File notepad chrome", "PowerShell",
+        ))
+        self.assert_refused(self.invoke(f"open chrome {flag}headless"), self.flags)
+
+    def test_start_process_space_joined_argument_list(self):
+        flag = "-" * 2
+        safety = " ".join(self.flags[:-1])
+        for command, missing in (
+            (f'Start-Process chrome -ArgumentList "{flag}headless {flag}screenshot=x.png https://example.test"', self.flags),
+            (rf"""Start-Process 'C:\Fixture Files\Browser\chrome.exe' -ArgumentList "{flag}headless {flag}remote-debugging-port=9222" """, self.flags),
+            (rf'Start-Process msedge -ArgumentList "{flag}user-data-dir=C:\fixture {flag}headless {flag}print-to-pdf=o.pdf p.html"', self.flags[:-1]),
+            (f"""Start-Process chrome -Args '{flag}headless {flag}user-agent="fixture {safety}"'""", self.flags),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command, "PowerShell"), missing)
+        for arguments in (
+            '"https://example.test"',
+            f'"{flag}new-window https://example.test"',
+            f"""'{flag}user-agent="fixture {flag}headless"'""",
+            rf"""'{flag}headless {safety} {flag}user-data-dir="C:\fixture profile" {flag}screenshot=x.png'""",
+        ):
+            with self.subTest(arguments=arguments):
+                self.assert_silent(self.invoke(f"Start-Process chrome -ArgumentList {arguments}", "PowerShell"))
+
+    def test_start_process_positional_argument_list(self):
+        flag = "-" * 2
+        for command in (
+            f'Start-Process chrome "{flag}headless {flag}screenshot=x.png https://example.test"',
+            f'Start-Process -FilePath chrome "{flag}headless {flag}screenshot=x.png https://example.test"',
+            f"Start-Process msedge '{flag}headless {flag}print-to-pdf=o.pdf p.html'",
+            f"Start-Process chrome -WorkingDirectory fixture '{flag}headless {flag}dump-dom https://example.test'",
+            f"Start-Process -FilePath:chrome {flag}headless",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command, "PowerShell"), self.flags)
+        safety = " ".join(self.flags[:-1]) + f" {self.flags[-1]}=profile"
+        for command in (
+            'Start-Process chrome "https://example.test"',
+            f'Start-Process chrome "{flag}headless {safety} {flag}screenshot=x.png p.html"',
+            f"Start-Process -FilePath fixture.exe '{flag}headless {flag}browser chrome'",
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command, "PowerShell"))
+
+    def test_expands_only_visible_literal_option_assignments(self):
+        flag = "-" * 2
+        four = " ".join(self.flags[:-1])
+        safety = four + f" {self.flags[-1]}=/tmp/profile"
+        command = f"chrome {flag}headless {flag}print-to-pdf=o.pdf $OPTS x.html"
+        self.assert_silent(self.invoke(f"OPTS='{safety}'; {command}"))
+        self.assert_refused(self.invoke(f"OPTS='{four}'; {command}"), self.flags[-1:])
+        self.assert_refused(self.invoke(f'OPTS="$(printf %s \'{safety}\')"; {command}'), self.flags)
+        self.assert_refused(self.invoke(f"{command}; OPTS='{safety}'"), self.flags)
+        self.assert_refused(self.invoke(f"OPTS='{safety}'; {command}; OPTS='{four}'; {command}"), self.flags[-1:])
+        literal_reference = command.replace("$OPTS", "'$OPTS'")
+        self.assert_refused(self.invoke(f"OPTS='{safety}'; {literal_reference}"), self.flags)
+        self.assert_silent(self.invoke(f"PROFILE={self.flags[-1]}=/tmp/profile; chrome {flag}headless {four} $PROFILE"))
+        braced = "$" + "{OPTS}"
+        self.assert_silent(self.invoke(f'OPTS="{safety}"; {command.replace("$OPTS", braced)}'))
+        for variable in ('"$OPTS"', f'"{braced}"'):
+            self.assert_refused(self.invoke(f'OPTS="{safety}"; {command.replace("$OPTS", variable)}'), self.flags)
+        array = "$" + "{OPTS[@]}"
+        for variable in (array, f'"{array}"'):
+            self.assert_silent(self.invoke(f"OPTS=({safety}); {command.replace('$OPTS', variable)}"))
+        self.assert_refused(self.invoke(f"OPTS=('{safety}'); {command.replace('$OPTS', array)}"), self.flags)
+        items = ", ".join(f"'{word}'" for word in (*self.flags[:-1], f"{self.flags[-1]}=profile"))
+        self.assert_silent(self.invoke(f"$opts = @({items}); & chrome {flag}headless @OPTS", "PowerShell"))
+        self.assert_silent(self.invoke(f"$opts = {items}; & chrome {flag}headless $opts", "PowerShell"))
+        self.assert_refused(self.invoke(f'$opts = "{safety}"; & chrome {flag}headless "$opts"', "PowerShell"), self.flags)
+        self.assert_refused(self.invoke(f"$opts = '{safety}'; & chrome {flag}headless $opts", "PowerShell"), self.flags)
+        self.assert_refused(self.invoke(f"$opts = '{safety}'.Split(' '); & chrome {flag}headless @opts", "PowerShell"), self.flags)
+        self.assert_refused(self.invoke(f'$opts = @({items}); & chrome {flag}headless "$opts"', "PowerShell"), self.flags)
+
+    def test_only_standalone_assignments_are_trusted(self):
+        flag = "-" * 2
+        safety = " ".join(self.flags[:-1]) + f" {self.flags[-1]}=/tmp/profile"
+        assignment = f"OPTS='{safety}'"
+        launch = f"chrome {flag}headless {flag}print-to-pdf=o.pdf $OPTS x.html"
+        for command in (
+            f'[ -n "$X" ] && {assignment}; {launch}',
+            f'[ -n "$X" ] || # conditional\n{assignment}; {launch}',
+            f"{assignment} && {launch}",
+            f"true | {assignment}; {launch}",
+            f"(echo ready; {assignment}); {launch}",
+            f"{{ echo ready; {assignment}; }}; {launch}",
+            f"if true; then echo ready; {assignment}; fi; {launch}",
+            f"for item in a; do echo ready; {assignment}; done; {launch}",
+            f"fixture() {{ echo ready; {assignment}; }}; fixture; {launch}",
+            f"fixture() if true; then echo ready; {assignment}; fi; fixture; {launch}",
+            f"(case \"$X\" in fixture) echo ready ;; esac; {assignment}); {launch}",
+            f"export {assignment}; {launch}",
+            f"local {assignment}; {launch}",
+            f"declare {assignment}; {launch}",
+            f"readonly {assignment}; {launch}",
+            f"{assignment}; unset OPTS; {launch}",
+            f"{assignment}; true && OPTS=fixture; {launch}",
+            f"{assignment}; if true; then OPTS=fixture; fi; {launch}",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command), self.flags)
+        self.assert_silent(self.invoke(f"{assignment}; {launch}"))
+        self.assert_silent(self.invoke(f"{assignment} # fixture\n{launch}"))
+        self.assert_silent(self.invoke(f"if true; then echo ready; fi; {assignment}; {launch}"))
+
+        items = ", ".join(f"'{word}'" for word in (*self.flags[:-1], f"{self.flags[-1]}=profile"))
+        assignment = f"$opts = @({items})"
+        launch = f"& chrome {flag}headless @opts"
+        self.assert_refused(self.invoke(f"if ($fixture) {{ {assignment} }}; {launch}", "PowerShell"), self.flags)
+        self.assert_refused(self.invoke(f"{assignment}; Remove-Variable -Name Opts; {launch}", "PowerShell"), self.flags)
+        self.assert_silent(self.invoke(f"{assignment}; {launch}", "PowerShell"))
+
+    def test_variable_launches(self):
+        flag = "-" * 2
+        braced = "$" + "{CHROME}"
+        for tool, assignment, prefix in (
+            ("Bash", 'CHROME="/c/Program Files/Google/Chrome/Application/chrome.exe"', ""),
+            ("PowerShell", r'$CHROME = "C:\Program Files\Google\Chrome\Application\chrome.exe"', "& "),
+        ):
+            for variable in ("$CHROME", '"$CHROME"', braced, f'"{braced}"'):
+                with self.subTest(tool=tool, variable=variable):
+                    command = f"{assignment}; {prefix}{variable} {flag}headless {flag}print-to-pdf=o.pdf p.html"
+                    self.assert_refused(self.invoke(command, tool), self.flags)
+
+    def test_override_logs_only_refused_segments(self):
+        flag = "-" * 2
+        segment = f"Start-Process msedge -ArgumentList '{flag}headless','{flag}screenshot=shot.png'"
+        self.assert_silent(self.invoke("msedge https://example.test # raw-browser-ok: fixture"))
+        self.assertFalse((self.home / ".claude" / "raw-browser-log.jsonl").exists())
+        self.assert_silent(self.invoke(f"Write-Output ready; {segment} # raw-browser-ok: fixture", "PowerShell"))
+        self.assert_override_log("raw-browser-log.jsonl", "fixture", [segment])
+        self.assert_refused(self.invoke(segment + " # raw-browser-ok:   ", "PowerShell"), self.flags)
+
+    def test_without_installed_renderer(self):
+        self.configure(())
+        self.assert_silent(self.invoke(f"chromium {'-' * 2}headless"))
 
 
 class SecretGuardTests(HookCase):
@@ -3569,9 +4982,9 @@ class TurnProgressTests(HookCase):
             "hook_event_name": name, "session_id": "sample-session", **payload,
         }, limit=limit)
 
-    def cli(self, *args):
+    def cli(self, *args, command="set"):
         return subprocess.run(
-            [sys.executable, str(HOOK_DIR / "turn_progress.py"), "set", *args],
+            [sys.executable, str(HOOK_DIR / "turn_progress.py"), command, *args],
             env={**os.environ, "CLAUDE_HOOKS_HOME": str(self.home)},
             capture_output=True, text=True, encoding="utf-8", check=False, timeout=scaled(5),
         )
@@ -3582,6 +4995,161 @@ class TurnProgressTests(HookCase):
 
     def fields(self):
         return dict(line.split("=", 1) for line in self.env_path.read_text(encoding="utf-8").splitlines())
+
+    def assert_title(self, result, title):
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertTrue(result.stdout.isascii())
+        self.assertEqual(json.loads(result.stdout), {"terminalSequence": f"\x1b]2;{title}\x07"})
+
+    def test_terminal_title_forms_with_pinned_time(self):
+        import turn_progress
+
+        now = 1_700_000_000
+        payload = {
+            "session_id": "sample-session", "cwd": str(self.home / "project"),
+            "tool_name": "Bash", "tool_input": {"command": "python 'turn_progress.py' set"},
+        }
+        cases = (
+            ("PostToolUse", "working", 180, 0, "~40%"),
+            ("PostToolUse", "working", 1, 0, "~95%"),
+            ("PostToolUse", "working", 0, 0, "~95%"),
+            ("PostToolUse", "working", None, 0, "…"),
+            ("PostToolUse", "working", None, 3601, "…"),
+            ("PostToolUse", "working", -1801, 0, "…"),
+            ("Stop", "waiting", 180, 0, "⏳ ~40%"),
+            ("Stop", "waiting", None, 0, "⏳"),
+            ("Stop", "waiting", -1801, 0, "⏳"),
+            ("Stop", "done", None, 0, "✓"),
+        )
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(turn_progress, "now", return_value=now),
+            mock.patch.object(turn_progress, "read_payload", return_value=payload),
+        ):
+            for event, phase, left, age, suffix in cases:
+                with self.subTest(event=event, phase=phase, left=left, age=age):
+                    payload["hook_event_name"] = event
+                    state = json.dumps({
+                        "state": phase, "started_at": now - 120, "updated_at": now - age,
+                        "eta_at": now + left if left is not None else None,
+                    })
+                    atomic_write_text(self.state_path, state)
+                    with contextlib.redirect_stdout(io.StringIO()) as output:
+                        turn_progress.hook()
+                    self.assertTrue(output.getvalue().isascii())
+                    self.assertEqual(json.loads(output.getvalue()), {"terminalSequence": f"\x1b]2;project {suffix}\x07"})
+                    self.assertEqual(self.state_path.read_text(encoding="utf-8"), state)
+        self.assertFalse(self.env_path.exists())
+        self.assertFalse(self.log.exists())
+
+    def test_stop_without_state_uses_cwd_or_claude_without_writing(self):
+        self.assert_title(self.event("Stop", cwd=str(self.home / "project")), "project ✓")
+        for payload in ({}, {"cwd": ""}, {"cwd": 1}, {"cwd": "\u200b \x1b"}):
+            with self.subTest(payload=payload):
+                self.assert_title(self.event("Stop", **payload), "Claude ✓")
+        self.assertFalse(self.progress.exists())
+
+    def test_prompt_title_preserves_context_and_uses_ascii_only_when_enabled(self):
+        import shlex
+        import turn_progress
+
+        payload = {
+            "hook_event_name": "UserPromptSubmit", "session_id": "sample-session",
+            "cwd": str(self.home / "  pr\x1bo\u200bject \u00a0 ☃  "),
+        }
+        executable = self.home / "répertoire" / "python"
+        interpreter = shlex.quote(executable.as_posix())
+        hook_path = shlex.quote((HOOK_DIR / "turn_progress.py").as_posix())
+        context = {"hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": f'Progress row: for multi-step work run "{interpreter} {hook_path} set --session sample-session --desc <ten words> --steps <done>/<total> --minutes <left>" at the start and when a step finishes; add --waiting before ending a turn with background work still running.',
+        }}
+        with (
+            mock.patch.dict(os.environ, {"CLAUDE_HOOKS_HOME": str(self.home)}),
+            mock.patch.object(sys, "executable", str(executable)),
+            mock.patch.object(turn_progress, "read_payload", return_value=payload),
+        ):
+            with contextlib.redirect_stdout(io.StringIO()) as enabled:
+                turn_progress.hook()
+            atomic_write_text(self.progress.parent / "machine.json", '{"terminal_title": false}')
+            with contextlib.redirect_stdout(io.StringIO()) as disabled:
+                turn_progress.hook()
+        self.assertTrue(enabled.getvalue().isascii())
+        self.assertEqual(json.loads(enabled.getvalue()), {**context, "terminalSequence": "\x1b]2;project ☃ …\x07"})
+        self.assertEqual(disabled.getvalue(), json.dumps(context, ensure_ascii=False) + "\n")
+
+    def test_damaged_title_file_keeps_prompt_context(self):
+        title_path = self.progress.parent / "titles" / "sample-session.txt"
+        title_path.parent.mkdir(parents=True)
+        title_path.write_bytes(b"\xff")
+        result = self.event("UserPromptSubmit", prompt="keep tracking")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(list(json.loads(result.stdout)), ["hookSpecificOutput"])
+        self.assertEqual(read_json_test(self.state_path)["state"], "working")
+
+    def test_post_tool_use_ignores_other_commands_tools_and_disabled_titles(self):
+        command = {"command": 'python "turn_progress.py" set'}
+        for tool, tool_input in (
+            ("Bash", {"command": "python other.py set"}),
+            ("Bash", {"command": "python turn_progress.py setup"}),
+            ("Bash", {"command": 1}),
+            ("Write", command),
+        ):
+            with self.subTest(tool=tool, tool_input=tool_input):
+                result = self.event("PostToolUse", tool_name=tool, tool_input=tool_input)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        for flag in ("terminal_title", "progress_line"):
+            atomic_write_text(self.progress.parent / "machine.json", json.dumps({flag: False}))
+            for event in ("PostToolUse", "Stop"):
+                result = self.event(event, tool_name="Bash", tool_input=command)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assertFalse(self.progress.exists())
+
+    def test_post_tool_use_titles_damaged_state_without_writing(self):
+        atomic_write_text(self.state_path, '{"state":')
+        result = self.event("PostToolUse", tool_name="Bash", tool_input={"command": "python turn_progress.py set"})
+        self.assert_title(result, "Claude ✓")
+        self.assertEqual(self.state_path.read_text(encoding="utf-8"), '{"state":')
+        self.assertFalse(self.env_path.exists())
+
+    def test_title_command_sets_and_clears_the_session_base(self):
+        cwd = str(self.home / "project")
+        title_path = self.progress.parent / "titles" / "sample-session.txt"
+        result = self.cli("--session", "sample-session", "--name", "  Mé\x1bmo\u200b \u00a0 ☃  ", command="title")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "title set: Mémo ☃\n", ""))
+        self.assertEqual(title_path.read_text(encoding="utf-8"), "Mémo ☃")
+        result = self.event("UserPromptSubmit", cwd=cwd)
+        self.assertEqual(json.loads(result.stdout)["terminalSequence"], "\x1b]2;Mémo ☃ …\x07")
+        tool_input = {"command": 'python "turn_progress.py" title'}
+        self.assert_title(self.event("PostToolUse", cwd=cwd, tool_name="PowerShell", tool_input=tool_input), "Mémo ☃ …")
+
+        result = self.cli("--session", "sample-session", "--name", "", command="title")
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "title cleared\n", ""))
+        self.assertFalse(title_path.exists())
+        self.assert_title(self.event("PostToolUse", cwd=cwd, tool_name="Bash", tool_input=tool_input), "project …")
+
+    def test_title_command_refuses_overlong_names_and_invalid_sessions(self):
+        for session, name, message in (
+            ("sample-session", "a" * 61, "name must be at most 60 characters"),
+            ("../invalid", "project", "invalid session id"),
+        ):
+            with self.subTest(session=session, name=name):
+                result = self.cli("--session", session, "--name", name, command="title")
+                self.assertEqual((result.returncode, result.stdout), (2, ""))
+                self.assertEqual(len(result.stderr.splitlines()), 1)
+                self.assertIn(message, result.stderr)
+        self.assertFalse((self.progress.parent / "titles").exists())
+
+    def test_prompt_submit_prunes_old_titles_except_for_the_active_session(self):
+        titles = self.progress.parent / "titles"
+        for name in ("sample-session", "stale", "recent"):
+            atomic_write_text(titles / f"{name}.txt", name)
+        old = int(time.time()) - 8 * 86400
+        for name in ("sample-session", "stale"):
+            os.utime(titles / f"{name}.txt", (old, old))
+        result = self.event("UserPromptSubmit")
+        self.assertEqual(json.loads(result.stdout)["terminalSequence"], "\x1b]2;sample-session …\x07")
+        self.assertEqual(sorted(path.name for path in titles.glob("*.txt")), ["recent.txt", "sample-session.txt"])
 
     def test_prompt_submit_creates_state_and_emits_context(self):
         prompt = '<command-args label="value > here">one  two three</command-args>\nfour five six seven eight nine ten eleven twelve'
@@ -3709,7 +5277,7 @@ class TurnProgressTests(HookCase):
                 self.assertEqual(self.fields()["DESC"], description)
 
                 result = self.event("Stop")
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assert_title(result, "Claude ✓")
                 rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
                 self.assertEqual(len(rows), count)
                 self.assertEqual(rows[-1]["started_at"], state["started_at"])
@@ -3792,7 +5360,7 @@ class TurnProgressTests(HookCase):
                 self.assertIs(read_json_test(self.state_path)["background"], True)
                 self.set_progress("--desc", "background work")
             result = self.event("Stop")
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            self.assert_title(result, "Claude ✓")
             state = read_json_test(self.state_path)
             self.assertEqual(state["state"], "done")
             self.assertIs(state["background"], True)
@@ -3802,7 +5370,7 @@ class TurnProgressTests(HookCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("background", read_json_test(self.state_path))
         result = self.event("Stop")
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_title(result, "Claude ✓")
         rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0], previous_row)
@@ -3823,7 +5391,7 @@ class TurnProgressTests(HookCase):
 
                 state = read_json_test(self.state_path)
                 result = self.event("Stop")
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assert_title(result, "Claude ✓")
                 if expected:
                     self.assertNotIn("background", state)
                     rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -3836,7 +5404,7 @@ class TurnProgressTests(HookCase):
         self.event("UserPromptSubmit", prompt="finish this")
         for _ in range(2):
             result = self.event("Stop")
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            self.assert_title(result, "Claude ✓")
         state = read_json_test(self.state_path)
         self.assertEqual(state["state"], "done")
         self.assertEqual(self.fields()["FINISHED_AT"], str(state["finished_at"]))
@@ -3858,7 +5426,7 @@ class TurnProgressTests(HookCase):
             started = time.monotonic()
             result = self.event("Stop", limit=4.5)
             self.assertGreaterEqual(time.monotonic() - started, 1.8)
-            self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+            self.assert_title(result, "Claude ✓")
             state = read_json_test(self.state_path)
             self.assertEqual(state["state"], "done")
             self.assertEqual(self.fields()["STATE"], "done")
@@ -3872,7 +5440,7 @@ class TurnProgressTests(HookCase):
             for index in range(205)
         ), encoding="utf-8")
         result = self.event("Stop")
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_title(result, "Claude ✓")
         rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
         self.assertEqual([row["session_id"] for row in rows], [f"old-{index}" for index in range(6, 205)] + ["sample-session"])
         self.assertTrue(all("description" not in row for row in rows))
@@ -3881,7 +5449,7 @@ class TurnProgressTests(HookCase):
         self.set_progress("--waiting", "--desc", "background task")
         before = self.state_path.read_bytes(), self.env_path.read_bytes()
         result = self.event("Stop")
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_title(result, "Claude ⏳")
         self.assertEqual((self.state_path.read_bytes(), self.env_path.read_bytes()), before)
         self.assertFalse(self.log.exists())
 
@@ -3891,7 +5459,7 @@ class TurnProgressTests(HookCase):
                 atomic_write_text(self.state_path, raw)
                 now = int(time.time())
                 result = self.event("Stop")
-                self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+                self.assert_title(result, "Claude ✓")
                 state = read_json_test(self.state_path)
                 self.assertGreaterEqual(state["started_at"], now)
                 self.assertEqual(state["finished_at"], state["started_at"])
@@ -3917,7 +5485,7 @@ class TurnProgressTests(HookCase):
         self.assertTrue({"minutes", "estimated_at", "updated_at"}.isdisjoint(state))
 
         result = self.event("Stop")
-        self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
+        self.assert_title(result, "Claude ✓")
         state = read_json_test(self.state_path)
         self.assertEqual((state["state"], state["description"], state["steps_done"]), ("done", "", 0))
         row, = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
@@ -4031,7 +5599,7 @@ class TurnProgressTests(HookCase):
             with self.subTest(raw=raw):
                 result = self.run_hook("turn_progress.py", raw=raw)
                 self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
-        for event in ("Stop", "PreToolUse"):
+        for event in ("PostToolUse", "PreToolUse"):
             result = self.event(event)
             self.assertEqual((result.returncode, result.stdout, result.stderr), (0, "", ""))
         self.assertFalse(self.progress.exists())
@@ -6610,7 +8178,8 @@ class InstallerTests(unittest.TestCase):
         unrelated = {"hooks": [{"type": "command", "command": "custom-event"}]}
         stale = {"hooks": [{"type": "command", "command": "python old/turn_progress.py"}]}
         events = ("UserPromptSubmit", "Stop")
-        settings_path.write_text(json.dumps({"hooks": {event: [stale, unrelated, stale] for event in events}}), encoding="utf-8")
+        settings_path.write_text(json.dumps({"hooks": {event: [stale, unrelated, stale] for event in (*events, "PostToolUse")}}), encoding="utf-8")
+        env_key = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
         for _ in range(2):
             result = self.run_install(home, copied)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
@@ -6622,9 +8191,22 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(len(entries), 2)
                 self.assertEqual(entries[0], unrelated)
                 self.assertIn("/.claude/hooks/turn_progress.py", entries[1]["hooks"][0]["command"])
+            post = [entry for entry in settings["hooks"]["PostToolUse"] if "turn_progress.py" in json.dumps(entry)]
+            self.assertEqual(post, [{"matcher": "Bash|PowerShell", "hooks": settings["hooks"]["Stop"][1]["hooks"]}])
+            self.assertIn(unrelated, settings["hooks"]["PostToolUse"])
+            self.assertEqual(settings["env"][env_key], "1")
         self.assertTrue((home / ".claude" / "hooks" / "turn_progress.py").is_file())
 
         local_path = home / ".claude" / "local" / "machine.local.json"
+        local_path.write_text(json.dumps({"terminal_title": False}), encoding="utf-8")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        settings = read_json_test(settings_path)
+        self.assertNotIn("turn_progress.py", json.dumps(settings["hooks"]["PostToolUse"]))
+        self.assertNotIn(env_key, settings["env"])
+        for event in events:
+            self.assertIn("/.claude/hooks/turn_progress.py", settings["hooks"][event][1]["hooks"][0]["command"])
+
         local_path.write_text(json.dumps({"progress_line": False}), encoding="utf-8")
         result = self.run_install(home, copied)
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
@@ -6633,6 +8215,8 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("\n- Progress row:", rendered.read_text(encoding="utf-8"))
         for event in events:
             self.assertEqual(settings["hooks"][event], [unrelated])
+        self.assertNotIn("turn_progress.py", json.dumps(settings["hooks"]["PostToolUse"]))
+        self.assertNotIn(env_key, settings["env"])
 
         settings["statusLine"]["refreshInterval"] = 17
         settings_path.write_text(json.dumps(settings), encoding="utf-8")
@@ -7907,6 +9491,11 @@ class InstallerTests(unittest.TestCase):
     def test_draft_wrap_hook_is_installed_once(self):
         home = self.new_home("draft-wrap-home")
         copied = self.copy_repo_without_local_machine_files("draft-wrap-repo")
+        settings_path = home / ".claude" / "settings.json"
+        settings_path.parent.mkdir()
+        settings_path.write_text(json.dumps({"hooks": {"PreToolUse": [{
+            "matcher": "Bash|PowerShell", "hooks": [{"type": "command", "command": "python gh_account_guard.py"}],
+        }]}}), encoding="utf-8")
         for attempt in range(2):
             result = self.run_install(home, copied)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -7924,9 +9513,14 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(len(commands), 3 if machine.get("codex_first", True) else 2)
         shell_entries = [entry for entry in settings["hooks"]["PreToolUse"] if entry.get("matcher") == "Bash|PowerShell"]
         self.assertEqual(len(shell_entries), 1)
-        self.assertEqual(len(shell_entries[0]["hooks"]), 2)
-        self.assertIn("secret_guard.py", shell_entries[0]["hooks"][0]["command"])
-        self.assertIn("destructive_guard.py", shell_entries[0]["hooks"][1]["command"])
+        commands = [hook["command"] for hook in shell_entries[0]["hooks"]]
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(sum("command_guard.py" in command for command in commands), 1)
+        self.assertNotIn("gh_account_guard.py", json.dumps(settings["hooks"]["PreToolUse"]))
+        self.assertIn("secret_guard.py", commands[0])
+        self.assertIn("destructive_guard.py", commands[1])
+        self.assertIn("command_guard.py", commands[2])
+        self.assertTrue((home / ".claude" / "hooks" / "command_guard.py").is_file())
 
     def test_temp_sweep_hook_install_replaces_stale_entries(self):
         home = self.new_home("temp sweep home")
@@ -7964,6 +9558,7 @@ class InstallerTests(unittest.TestCase):
                 stale = [{"hooks": [{"command": name}]} for name in (
                     "codex-first-guard.ps1", "codex_first_guard.py", "secret-guard.ps1",
                     "secret_guard.py", "draft_wrap_guard.py", "destructive_guard.py",
+                    "gh_account_guard.py", "command_guard.py",
                 )]
                 unrelated = {"matcher": "Read", "hooks": [{"command": "custom-pre"}]}
                 settings = {"hooks": {"PreToolUse": stale + [unrelated]}}
@@ -7979,7 +9574,7 @@ class InstallerTests(unittest.TestCase):
                     self.assertEqual(entries[1], {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": expected})
                     self.assertEqual(entries[2], {"matcher": "Bash|PowerShell", "hooks": [
                         installer.command_hook(Path(sys.executable), home / ".claude" / "hooks" / name)
-                        for name in ("secret_guard.py", "destructive_guard.py")
+                        for name in ("secret_guard.py", "destructive_guard.py", "command_guard.py")
                     ]})
                     if machine.get("codex_first") is False:
                         self.assertNotIn("codex_first_guard", json.dumps(settings))
@@ -8082,11 +9677,14 @@ class InstallerTests(unittest.TestCase):
         brief = {"matcher": "Bash|PowerShell", "hooks": [installer.command_hook(
             Path(sys.executable), home / ".claude" / "hooks" / "pr_brief_nudge.py",
         )]}
+        title = {"matcher": "Bash|PowerShell", "hooks": [installer.command_hook(
+            Path(sys.executable), home / ".claude" / "hooks" / "turn_progress.py",
+        )]}
         for attempt in range(2):
             existing = installer.merge_settings(existing, {}, home)
-            self.assertEqual(existing["hooks"]["PostToolUse"], [unrelated, expected, brief])
+            self.assertEqual(existing["hooks"]["PostToolUse"], [unrelated, expected, brief, title])
         fresh = installer.merge_settings({}, {}, home)
-        self.assertEqual(fresh["hooks"]["PostToolUse"], [expected, brief])
+        self.assertEqual(fresh["hooks"]["PostToolUse"], [expected, brief, title])
 
     def test_disabled_context_save_hook_removes_stale_entries(self):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
@@ -8100,11 +9698,38 @@ class InstallerTests(unittest.TestCase):
         brief = {"matcher": "Bash|PowerShell", "hooks": [installer.command_hook(
             Path(sys.executable), home / ".claude" / "hooks" / "pr_brief_nudge.py",
         )]}
+        title = {"matcher": "Bash|PowerShell", "hooks": [installer.command_hook(
+            Path(sys.executable), home / ".claude" / "hooks" / "turn_progress.py",
+        )]}
         for attempt in range(2):
             existing = installer.merge_settings(existing, machine, home)
-            self.assertEqual(existing["hooks"]["PostToolUse"], [unrelated, brief])
-        self.assertEqual(installer.merge_settings({}, machine, home)["hooks"]["PostToolUse"], [brief])
+            self.assertEqual(existing["hooks"]["PostToolUse"], [unrelated, brief, title])
+        self.assertEqual(installer.merge_settings({}, machine, home)["hooks"]["PostToolUse"], [brief, title])
 
+
+    def test_terminal_title_merge_respects_statusline_and_machine_environment(self):
+        spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        home = self.new_home("terminal-title-merge-home")
+        env_key = "CLAUDE_CODE_DISABLE_TERMINAL_TITLE"
+        for machine, available in (
+            ({"terminal_title": False}, True), ({"progress_line": False}, True),
+            ({"statusline": False}, True), ({}, False),
+        ):
+            with self.subTest(machine=machine, available=available):
+                settings = installer.merge_settings({}, machine, home, statusline_available=available)
+                self.assertNotIn("turn_progress.py", json.dumps(settings["hooks"]["PostToolUse"]))
+                self.assertNotIn(env_key, settings["env"])
+
+        for enabled, value in ((True, "0"), (False, "1")):
+            with self.subTest(enabled=enabled):
+                machine = {"terminal_title": enabled, "settings": {"env": {env_key: value}}}
+                settings = installer.merge_settings({}, machine, home)
+                self.assertEqual(settings["env"][env_key], value)
+                self.assertEqual("turn_progress.py" in json.dumps(settings["hooks"]["PostToolUse"]), enabled)
+        settings = installer.merge_settings({"env": {env_key: "0"}}, {"terminal_title": False}, home)
+        self.assertEqual(settings["env"][env_key], "0")
 
     def test_unexpected_post_tool_use_shape_is_replaced(self):
         spec = importlib.util.spec_from_file_location("install", REPO / "install.py")
@@ -9959,7 +11584,7 @@ class InstallerTests(unittest.TestCase):
         for output in (self.base / "manifest-publish.zip", self.base / "manifest-publish-directory"):
             result = self.run_bundle(copied, output)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertIn("(94 files)", result.stdout)
+            self.assertIn("(100 files)", result.stdout)
             if output.suffix == ".zip":
                 with zipfile.ZipFile(output) as archive:
                     self.assertNotIn("MANIFEST.txt", archive.namelist())

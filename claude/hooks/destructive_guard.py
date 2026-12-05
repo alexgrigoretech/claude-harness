@@ -6,56 +6,55 @@ DESTRUCTIVE_GUARD_TEMP_ROOTS is meant for the test suite; in a real session it r
 import os
 import re
 import sys
+from collections import namedtuple
 
 from _common import read_payload
 
 
 CANDIDATE = re.compile(
     r"\b(?:rm|ri|rd|rmdir|del|erase|Remove-Item)\b|"
-    r"\bgit\b[\s\S]*\b(?:clean|reset|branch|push)\b|\bfind\b[\s\S]*\s-delete\b", re.I
+    r"\bgit\b[\s\S]*\b(?:clean|reset|branch|push|checkout|restore|stash)\b|\bfind\b[\s\S]*\s-delete\b", re.I
 )
 TOKENS = re.compile(r"confirm-(delete|discard|drop|overwrite)=(\S+)")
-NESTED = {"ssh", "bash", "sh", "zsh", "powershell", "pwsh", "cmd", "wsl"}
 KINDS = ("delete", "discard", "drop", "overwrite")
+DELETE_NAMES = {"rm", "ri", "rd", "rmdir", "del", "erase", "remove-item"}
+GUARDED_NAMES = DELETE_NAMES | {"git"}
+RM_SUBCOMMANDS = {
+    "git", "docker", "podman", "npm", "pnpm", "yarn", "kubectl", "helm", "gh", "az", "aws",
+    "gcloud", "dvc", "conda", "pip", "uv", "cargo", "brew", "apt", "apt-get",
+    "gsutil", "rclone", "mc", "s3cmd", "hdfs", "hadoop", "databricks", "dbfs",
+}
+CHECKOUT_PATH_OPTIONS = {
+    "-q", "--quiet", "--progress", "--no-progress", "--overlay", "--no-overlay",
+    "--recurse-submodules", "--no-recurse-submodules", "--ignore-skip-worktree-bits",
+}
+CHECKOUT_EXPLICIT_PATH_OPTION = r"--force|-[qf]+"
+CHECKOUT_CONFLICT_OPTIONS = {"--ours", "--theirs", "--merge", "-m"}
+LOCATION_PUSH_COMMANDS = {"pushd", "push-location"}
+LOCATION_POP_COMMANDS = {"popd", "pop-location"}
+LOCATION_STACK_COMMANDS = LOCATION_PUSH_COMMANDS | LOCATION_POP_COMMANDS
+BRANCH_NON_MOVE_OPTIONS = {
+    "--all", "--remotes", "--list", "--show-current", "--verbose", "--contains",
+    "--no-contains", "--merged", "--no-merged", "--points-at", "--format", "--sort",
+    "--move", "--copy", "--edit-description", "--set-upstream-to", "--unset-upstream",
+}
+PUSH_BULK_OPTIONS = {"--all", "--branches", "--mirror", "--tags"}
+PUSH_VALUE_OPTIONS = {"--repo", "--receive-pack", "--exec", "-o", "--push-option"}
+GIT_CONTEXT_OPTIONS = {"-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"}
+GIT_CONTEXT_FLAGS = {
+    "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
+    "--noglob-pathspecs", "--icase-pathspecs",
+}
+GIT_OPERAND_LIMIT = 12
+PushPlan = namedtuple("PushPlan", "kinds remote changes ref_count prune bulk")
 
 
-def segments(command, tool_name="Bash", comments=None):
-    escape = "\\" if tool_name == "Bash" else "`"
-    quote = None
-    start = 0
-    index = 0
-    while index < len(command):
-        char = command[index]
-        if char == escape and quote != "'":
-            index += 2
-            continue
-        if quote:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == "#" and (index == 0 or command[index - 1].isspace()):
-            yield command[start:index].strip()
-            newline = command.find("\n", index)
-            if comments is not None:
-                comments.append(command[index + 1:newline if newline >= 0 else len(command)])
-            if newline < 0:
-                return
-            index = newline
-            start = index + 1
-        elif char in ";&|\n":
-            background = (
-                char == "&" and tool_name == "Bash"
-                and (index == 0 or command[index - 1] not in "><")
-                and command[index + 1:index + 2] != ">"
-            )
-            if char != "&" or command[index:index + 2] == "&&" or background:
-                yield command[start:index].strip()
-                if command[index:index + 2] in {"&&", "||"}:
-                    index += 1
-                start = index + 1
-        index += 1
-    yield command[start:].strip()
+def __getattr__(name):
+    if name == "segments":
+        from shell_read import segments
+
+        return segments
+    raise AttributeError(name)
 
 
 def resolve_target(target, cwd):
@@ -135,6 +134,8 @@ def add_counts(left, right):
 
 
 def delete_targets(words, tool_name="Bash"):
+    from shell_read import unquote
+
     name = words[0].lower()
     recursive = False
     targets = []
@@ -277,6 +278,10 @@ def git_output(cwd, arguments, git_options=()):
     return result.stdout.strip()
 
 
+def require_repository(cwd, git_options):
+    git_output(cwd, ["rev-parse", "--git-dir"], git_options)
+
+
 def ref_exists(cwd, ref, git_options=()):
     result = git_run(cwd, ["show-ref", "--verify", "--quiet", ref], git_options)
     if result.returncode not in (0, 1):
@@ -284,24 +289,22 @@ def ref_exists(cwd, ref, git_options=()):
     return result.returncode == 0
 
 
-def short_flag(word, flag):
-    return word.startswith("-") and not word.startswith("--") and flag in word[1:]
+def has_flag(options, long_name, short_letter):
+    from shell_read import short_flag
+
+    return any(word == long_name or short_flag(word, short_letter) for word in options)
 
 
-def operands(arguments, value_options=()):
-    result = []
-    literal = False
-    words = iter(arguments)
-    for word in words:
-        if literal:
-            result.append(word)
-        elif word == "--":
-            literal = True
-        elif word in value_options:
-            next(words, None)
-        elif not word.startswith("-"):
-            result.append(word)
-    return result
+def split_at_separator(args):
+    if "--" not in args:
+        return args, None
+    index = args.index("--")
+    return args[:index], args[index + 1:]
+
+
+def operands(arguments):
+    options, paths = split_at_separator(arguments)
+    return [word for word in options if not word.startswith("-")] + (paths or [])
 
 
 def reset_counts(args, cwd, detail, git_options):
@@ -326,91 +329,371 @@ def reset_counts(args, cwd, detail, git_options):
     ]
 
 
+def discard_count(paths, tree, cwd, detail, git_options):
+    args = ["diff", "--name-only"] + (["HEAD"] if tree else []) + ["--", *paths]
+    count = len(set(git_output(cwd, args, git_options).splitlines()))
+    return [("discard", count, f"{detail}: discards uncommitted changes in {count} tracked files")]
+
+
+def explicit_discard_count(paths, tree, cwd, detail, git_options):
+    # With two operands, diff can compare paths even outside a repository.
+    if len(paths) + tree == 2:
+        require_repository(cwd, git_options)
+    return discard_count(paths, tree, cwd, detail, git_options)
+
+
+def checkout_operands(options, explicit_paths):
+    return [word for word in options if word not in CHECKOUT_PATH_OPTIONS
+            and (not explicit_paths or not re.fullmatch(CHECKOUT_EXPLICIT_PATH_OPTION, word))
+            and word not in CHECKOUT_CONFLICT_OPTIONS and not word.startswith("--conflict=")]
+
+
+def checkout_discards(operands, explicit_paths):
+    if any(word.startswith("-") for word in operands):
+        return False
+    if explicit_paths is not None:
+        return bool(explicit_paths) and len(operands) <= 1
+    return bool(operands)
+
+
+def checkout_path_exists(word, cwd):
+    path = resolve_target(word, cwd)
+    return path is not None and os.path.exists(path)
+
+
+def resolves_to_commit(word, cwd, git_options):
+    ref = git_run(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options",
+                        word + "^{commit}"], git_options)
+    if ref.returncode not in (0, 1):
+        raise GitFailure()
+    return ref.returncode == 0
+
+
+def checkout_counts(operands, explicit_paths, cwd, detail, git_options):
+    if explicit_paths is not None:
+        return explicit_discard_count(explicit_paths, bool(operands), cwd, detail, git_options)
+    if len(operands) > GIT_OPERAND_LIMIT:
+        require_repository(cwd, git_options)
+        return [("discard", "unmeasured", f"{detail}: discard unmeasured (more than {GIT_OPERAND_LIMIT} operands)")]
+    if not os.path.isdir(cwd):
+        raise GitFailure()
+    first, *paths = operands
+    if first.startswith(":"):
+        return explicit_discard_count(operands, False, cwd, detail, git_options)
+    if any(word.startswith(":") or any(char in word for char in "*?[") for word in operands):
+        tree = resolves_to_commit(first, cwd, git_options)
+        if tree and not paths:
+            return []
+        return discard_count(paths if tree else operands, tree, cwd, detail, git_options)
+    first_is_path = checkout_path_exists(first, cwd)
+    if not (paths or first_is_path) or not all(checkout_path_exists(path, cwd) for path in paths):
+        return []
+    if resolves_to_commit(first, cwd, git_options):
+        return discard_count(paths, True, cwd, detail, git_options) if paths else []
+    if first_is_path and not any(resolves_to_commit(path, cwd, git_options) for path in paths):
+        return discard_count(operands, False, cwd, detail, git_options)
+    return []
+
+
+def restore_arguments(args):
+    flags = set()
+    paths = []
+    short = {"S": "--staged", "W": "--worktree", "p": "--patch", "s": "--source"}
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            paths.extend(words)
+        elif word.startswith("--"):
+            option = word.split("=", 1)[0]
+            if option.startswith("--no-"):
+                flags.discard("--" + option[5:])
+            else:
+                flags.add(option)
+            if word in {"--source", "--pathspec-from-file", "--conflict"}:
+                next(words, None)
+        elif word.startswith("-") and word != "-":
+            switches, source, attached = word[1:].partition("s")
+            flags.update(short[switch] for switch in switches + source if switch in short)
+            if source and not attached:
+                next(words, None)
+        else:
+            paths.append(word)
+    return flags, paths
+
+
+def branch_delete(options):
+    from shell_read import short_flag
+
+    return any(short_flag(word, "D") for word in options) or (
+        has_flag(options, "--delete", "d") and has_flag(options, "--force", "f")
+    )
+
+
+def branch_move_count(args, cwd, detail, git_options):
+    branch, *refs = operands(args)
+    ref = f"refs/heads/{branch}"
+    count = 0
+    if ref_exists(cwd, ref, git_options):
+        start = refs[0] if refs else "HEAD"
+        count = int(git_output(cwd, ["rev-list", "--count", ref, "--not", start,
+                                     f"--exclude={branch}", "--branches", "--remotes"], git_options))
+    return [("drop", count, f"{detail}: leaves behind {count} commits")]
+
+
+def push_arguments(args):
+    options = []
+    names = []
+    remote = None
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            names.extend(words)
+        elif word.startswith("-"):
+            option, separator, value = word.partition("=")
+            if option in PUSH_VALUE_OPTIONS:
+                value = value if separator else next(words, None)
+                if option == "--repo":
+                    remote = value
+            else:
+                options.append(word)
+        else:
+            names.append(word)
+    return options, remote, names
+
+
+def push_forces(options):
+    return has_flag(options, "--force", "f") or any(
+        word == "--mirror" or word.split("=", 1)[0] == "--force-with-lease" for word in options
+    )
+
+
+def push_deletes(ref):
+    return ref.startswith((":", "+:")) and ref not in {":", "+:"}
+
+
+def push_plan(args, before_separator):
+    if has_flag(before_separator, "--dry-run", "n"):
+        return None
+    options, option_remote, names = push_arguments(args)
+    remote = names[0] if names else (option_remote or None)
+    refs = names[1:]
+    ref_count = len(refs)
+    delete = has_flag(options, "--delete", "d")
+    prune = "--prune" in options
+    bulk = any(word in PUSH_BULK_OPTIONS for word in args)
+    targets = [("drop" if delete or push_deletes(ref) else "overwrite", ref) for ref in refs]
+    if delete or prune or any(kind == "drop" for kind, _ in targets):
+        force = push_forces(options)
+        changes = [(kind, ref) for kind, ref in targets if kind == "drop" or force or ref.startswith("+")]
+        if force and not refs and not delete:
+            changes.append(("overwrite", None))
+        kinds = ["drop"]
+        if any(kind == "overwrite" for kind, _ in changes):
+            kinds.append("overwrite")
+        return PushPlan(kinds, remote, changes, ref_count, prune, bulk and "overwrite" in kinds)
+    if push_forces(args) or any(word.startswith("+") for word in args):
+        changes = [("overwrite", ref) for ref in refs or [None]]
+        return PushPlan(["overwrite"], remote, changes, ref_count, False, bulk)
+    return None
+
+
+def upstream_remote(cwd, git_options):
+    upstream = git_run(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], git_options)
+    if upstream.returncode and not any(text in upstream.stderr.lower() for text in (
+        "no upstream configured", "no such branch", "head does not point to a branch",
+    )):
+        raise GitFailure()
+    return upstream.stdout.strip().split("/", 1)[0] if not upstream.returncode else "origin"
+
+
+def push_head(cwd, git_options, includes_drop):
+    # Preserve the abbreviation for force-only pushes and the branch name for mixed pushes.
+    result = git_run(cwd, ["rev-parse", "--symbolic-full-name", "HEAD", "--abbrev-ref", "HEAD"], git_options)
+    names = result.stdout.splitlines()
+    if result.returncode:
+        if includes_drop and names == ["HEAD"]:
+            return "HEAD"
+        raise GitFailure()
+    full, short = names
+    return full.removeprefix("refs/heads/") if includes_drop else short
+
+
+def bulk_overwrite(detail):
+    return ("overwrite", "unmeasured", f"{detail}: every branch or tag on the remote can be rewritten")
+
+
+def push_counts(plan, cwd, detail, git_options):
+    if plan.ref_count > GIT_OPERAND_LIMIT:
+        require_repository(cwd, git_options)
+        return [(kind, "unmeasured", f"{detail}: {kind} unmeasured (more than {GIT_OPERAND_LIMIT} refs)")
+                for kind in plan.kinds]
+    changes = plan.changes
+    results = []
+    if plan.prune:
+        results.append(("drop", "unmeasured", f"{detail}: every branch on the remote without a local branch is deleted"))
+    if plan.bulk:
+        results.append(bulk_overwrite(detail))
+        changes = [change for change in changes if change[0] != "overwrite"]
+    if not changes:
+        require_repository(cwd, git_options)
+        if not results:
+            raise GitFailure()
+        return results
+    remote = plan.remote if plan.remote is not None else upstream_remote(cwd, git_options)
+    return results + push_ref_counts(cwd, remote, changes, detail, git_options, "drop" in plan.kinds)
+
+
+def push_ref_counts(cwd, remote, changes, detail, git_options, includes_drop):
+    results = []
+    head = None
+    for kind, name in changes:
+        refspec = "HEAD" if name is None else name
+        refspec = refspec.removeprefix("+") if includes_drop else refspec.lstrip("+")
+        src, separator, dst = refspec.partition(":")
+        if not separator:
+            dst = src
+            if kind == "overwrite" and src == "HEAD":
+                if head is None:
+                    head = push_head(cwd, git_options, includes_drop)
+                dst = head
+                if name is None and not includes_drop:
+                    src = head
+        tracking = f"{remote}/{dst.removeprefix('refs/heads/')}"
+        ref = f"refs/remotes/{tracking}"
+        if not ref_exists(cwd, ref, git_options):
+            count = "new"
+            message = (f"unknown commits on {tracking}; "
+                       f"run git fetch {remote} first if the branch might exist on the remote")
+        else:
+            exclude = ["--branches", f"--exclude={tracking}", "--remotes"] if kind == "drop" else [src]
+            count = int(git_output(cwd, ["rev-list", "--count", ref, "--not", *exclude], git_options))
+            message = (f"deletes {tracking}, dropping {count} commits found nowhere else" if kind == "drop"
+                       else f"overwrites {count} commits on {tracking}")
+        results.append((kind, count, f"{detail}: {message}"))
+    return results
+
+
 def git_arguments(words, cwd):
     arguments = words[1:]
     git_options = []
     while arguments:
         option = arguments[0]
+        name, equals, _ = option.partition("=")
         if option == "-C" and len(arguments) >= 2:
             cwd = resolve_target(arguments[1], cwd)
             arguments = arguments[2:]
-        elif option in {"-c", "--git-dir", "--work-tree", "--namespace"} and len(arguments) >= 2:
+        elif option in GIT_CONTEXT_OPTIONS and len(arguments) >= 2:
             git_options.extend(arguments[:2])
             arguments = arguments[2:]
-        elif option in {"--no-pager", "-p", "--paginate"}:
-            arguments = arguments[1:]
-        elif option in {"--bare", "--no-replace-objects", "--literal-pathspecs"} or option.startswith(
-            ("--git-dir=", "--work-tree=", "--namespace=")
-        ):
+        elif option in GIT_CONTEXT_FLAGS or (equals and name in GIT_CONTEXT_OPTIONS):
             git_options.append(option)
+            arguments = arguments[1:]
+        elif option == "--super-prefix":
+            arguments = arguments[2:]
+        elif option.startswith("-"):
             arguments = arguments[1:]
         else:
             break
     return arguments, cwd, git_options
 
 
-def git_kinds(subcommand, args):
-    options = args[:args.index("--")] if "--" in args else args
+def git_kinds(subcommand, args, options, explicit_paths, *, strict=True, plan=None):
+    from shell_read import short_flag
+
     kinds = []
-    if subcommand in {"clean", "push"} and any(
-        word == "--dry-run" or short_flag(word, "n") for word in options
-    ):
-        return []
     if subcommand == "clean":
-        if any(word == "--force" or short_flag(word, "f") for word in options):
+        if not strict or (has_flag(options, "--force", "f") and not has_flag(options, "--dry-run", "n")):
             kinds = ["delete"]
     elif subcommand == "reset" and "--hard" in args:
         kinds = ["discard", "drop"] if operands(args) else ["discard"]
-    elif subcommand == "branch":
-        delete = any(word == "--delete" or short_flag(word, "d") for word in args)
-        force = any(word == "--force" or short_flag(word, "f") for word in args)
-        if any(short_flag(word, "D") for word in args) or (delete and force):
-            kinds = ["drop"]
-    elif subcommand == "push" and "--delete" not in args and "-d" not in args:
-        if any(
-            word in {"--force", "--mirror"} or short_flag(word, "f")
-            or word.split("=", 1)[0] == "--force-with-lease" or word.startswith("+")
-            for word in args
+    elif subcommand == "checkout":
+        if not strict or checkout_discards(options, explicit_paths):
+            kinds = ["discard"]
+    elif subcommand == "restore":
+        if not strict:
+            return ["discard"]
+        flags, paths = restore_arguments(args)
+        if (paths or "--pathspec-from-file" in flags) and "--patch" not in flags and (
+            "--staged" not in flags or "--worktree" in flags
         ):
-            kinds = ["overwrite"]
+            kinds = ["discard"]
+    elif subcommand == "stash" and args and args[0] in {"drop", "clear"}:
+        kinds = ["drop"]
+    elif subcommand == "branch":
+        if branch_delete(options):
+            kinds = ["drop"]
+        elif has_flag(options, "--force", "f") and operands(args):
+            if not any(
+                word.split("=", 1)[0] in BRANCH_NON_MOVE_OPTIONS
+                or any(short_flag(word, flag) for flag in "mMcCarlvu") for word in options
+            ):
+                kinds = ["drop"]
+    elif subcommand == "push":
+        plan = plan or push_plan(args, options)
+        if plan:
+            kinds = plan.kinds
     return kinds
 
 
 def measure_git(words, cwd, remote=False):
+    from shell_read import short_flag
+
     arguments, cwd, git_options = git_arguments(words, None if remote else cwd)
     if not arguments:
         return []
     subcommand, *args = arguments
     subcommand = subcommand.lower()
-    kinds = git_kinds(subcommand, args)
+    options, explicit_paths = split_at_separator(args)
+    if subcommand == "checkout":
+        options = checkout_operands(options, explicit_paths)
+    plan = push_plan(args, options) if subcommand == "push" else None
+    if subcommand == "push" and plan is None:
+        return []
+    kinds = git_kinds(subcommand, args, options, explicit_paths, plan=plan)
     if not kinds:
         return []
     detail = " ".join(words)
-    if subcommand == "push" and any(word in {"--all", "--mirror", "--tags"} for word in args):
-        return [("overwrite", "unmeasured", f"{detail}: every branch or tag on the remote can be rewritten")]
+    if subcommand == "push" and plan.bulk and "drop" not in kinds:
+        return [bulk_overwrite(detail)]
     if remote or cwd is None:
+        if subcommand == "checkout" and explicit_paths is None:
+            return []
         location = "target is remote" if remote else "working directory is unmeasured"
         return [(kind, "unmeasured", f"{detail}: {kind} unmeasured ({location})") for kind in kinds]
     try:
         if subcommand == "clean":
             flags = []
-            literal = False
-            for word in args:
-                if word == "--":
-                    literal = True
-                if not literal and word == "--force":
+            for word in options:
+                if word == "--force":
                     continue
-                if not literal and short_flag(word, "f"):
+                if short_flag(word, "f"):
                     word = "-" + word[1:].replace("f", "")
                     if word == "-":
                         continue
                 flags.append(word)
+            if explicit_paths is not None:
+                flags.extend(["--", *explicit_paths])
             output = git_output(cwd, ["clean", "-n"] + flags, git_options)
             count = sum(line.startswith("Would remove") for line in output.splitlines())
             return [("delete", count, f"{detail}: {count} paths from git clean")]
         if subcommand == "reset":
             return reset_counts(args, cwd, detail, git_options)
+        if subcommand == "checkout":
+            return checkout_counts(options, explicit_paths, cwd, detail, git_options)
+        if subcommand == "restore":
+            flags, paths = restore_arguments(args)
+            if "--pathspec-from-file" in flags:
+                require_repository(cwd, git_options)
+                raise GitFailure()
+            tree = bool(flags & {"--source", "--staged"})
+            return explicit_discard_count(paths, tree, cwd, detail, git_options)
+        if subcommand == "stash":
+            entries = git_output(cwd, ["stash", "list"], git_options).splitlines()
+            count = len(entries) if args[0] == "clear" else int(bool(entries))
+            return [("drop", count, f"{detail}: drops {count} stash entries")]
         if subcommand == "branch":
+            if not branch_delete(options):
+                return branch_move_count(args, cwd, detail, git_options)
             branches = [branch for branch in dict.fromkeys(operands(args))
                         if ref_exists(cwd, f"refs/heads/{branch}", git_options)]
             count = int(git_output(cwd, ["rev-list", "--count"]
@@ -418,113 +701,21 @@ def measure_git(words, cwd, remote=False):
                                    + [f"--exclude={branch}" for branch in branches]
                                    + ["--branches", "--remotes"], git_options)) if branches else 0
             return [("drop", count, f"{detail}: drops {count} unique commits")]
-        names = operands(args, {"--repo", "--receive-pack", "--exec", "-o", "--push-option"})
-        branch = None
-        if not names or len(names) == 1 or any(name.lstrip("+") == "HEAD" for name in names[1:]):
-            branch = git_output(cwd, ["rev-parse", "--abbrev-ref", "HEAD"], git_options)
-        if names:
-            remote, *refs = names
-        else:
-            upstream = git_run(cwd, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], git_options)
-            if upstream.returncode and not any(text in upstream.stderr.lower() for text in (
-                "no upstream configured", "no such branch", "head does not point to a branch",
-            )):
-                raise GitFailure()
-            remote = upstream.stdout.strip().split("/", 1)[0] if not upstream.returncode else "origin"
-            refs = []
-        results = []
-        for ref in refs or [branch]:
-            src, separator, dst = ref.lstrip("+").partition(":")
-            if not separator:
-                dst = branch if src == "HEAD" else src
-            dst = dst.removeprefix("refs/heads/")
-            tracking = f"refs/remotes/{remote}/{dst}"
-            if not ref_exists(cwd, tracking, git_options):
-                results.append(("overwrite", "new", f"{detail}: unknown commits on {remote}/{dst}; "
-                                f"run git fetch {remote} first if the branch might exist on the remote"))
-            else:
-                count = int(git_output(cwd, ["rev-list", "--count", tracking, "--not", src], git_options))
-                results.append(("overwrite", count, f"{detail}: overwrites {count} commits on {remote}/{dst}"))
-        return results
+        return push_counts(plan, cwd, detail, git_options)
     except NotRepository:
         return [(kind, 0, f"{detail}: 0 (not a repository)") for kind in kinds]
     except (GitFailure, ValueError):
         return [(kind, "unmeasured", f"{detail}: {kind} unmeasured") for kind in kinds]
 
 
-def unquote(word):
-    return word[1:-1] if len(word) >= 2 and word[0] in "\"'" and word[-1] == word[0] else word
-
-
-def split_commas(segment):
-    quote = None
-    result = []
-    escaped = False
-    for char in segment:
-        if escaped:
-            escaped = False
-        elif char == "`" and quote != "'":
-            escaped = True
-        elif quote:
-            if char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == ",":
-            char = " "
-        result.append(char)
-    return "".join(result)
-
-
-def command_words(segment, posix=True, split_lists=False):
-    import shlex
-
-    if split_lists:
-        segment = split_commas(segment)
-    try:
-        words = shlex.split(segment, posix=posix)
-    except ValueError:
-        words = segment.split()
-    if not posix:
-        words = [unquote(word) for word in words]
-    return words
-
-
-def command_name(word):
-    return os.path.splitext(word.replace("\\", "/").rsplit("/", 1)[-1])[0].lower()
-
-
-def leading_words(words, tool_name="Bash"):
-    words = list(words)
-    while words and words[-1] in {")", "}"}:
-        words.pop()
-    wrappers = {"sudo", "time", "env", "command", "nohup", "exec"}
-    keywords = {"then", "do", "else", "elif", "{", "(", "!"}
-    if tool_name != "Bash":
-        keywords.add("&")
-    while words:
-        name = command_name(words[0])
-        if words[0] in keywords or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", words[0]):
-            words.pop(0)
-        elif name in wrappers:
-            words.pop(0)
-            values = {"-u", "-g", "-h", "-p", "-C", "--user", "--group"} if name == "sudo" else {
-                "-u", "--unset", "-C", "--chdir", "-a", "-f", "-o",
-            }
-            while words and words[0].startswith("-"):
-                option = words.pop(0)
-                if option in values and words:
-                    words.pop(0)
-        else:
-            words[0] = name
-            break
-    return words
-
-
 def preserve_existing_targets(segment, targets, cwd, tool_name):
+    from shell_read import command_words, leading_words, syntax_segment
+
     if "\\" not in segment:
         return targets
-    words = leading_words(command_words(segment, posix=False, split_lists=tool_name != "Bash"), tool_name)
+    syntax, _ = syntax_segment(segment, tool_name)
+    words = command_words(syntax, posix=False, split_lists=tool_name != "Bash", keep_quotes=tool_name == "PowerShell")
+    words = leading_words(words, tool_name)
     preserved = delete_targets(words, tool_name) if words else None
     if preserved is None or len(preserved) != len(targets):
         return targets
@@ -541,44 +732,9 @@ def preserve_existing_targets(segment, targets, cwd, tool_name):
     return result
 
 
-def joined_command(words):
-    import shlex
-
-    return words[0] if len(words) == 1 else shlex.join(words)
-
-
-def nested_command(words):
-    name = words[0]
-    if name in {"ssh", "wsl"}:
-        args = words[1:]
-        if name == "wsl":
-            for index, word in enumerate(args):
-                if word in {"-e", "--exec", "--"}:
-                    return joined_command(args[index + 1:]), "Bash", True
-        value_options = {"-p", "-i", "-l", "-o", "-F", "-J", "-S", "-L", "-R"} if name == "ssh" else {
-            "-d", "--distribution", "-u", "--user", "--cd",
-        }
-        while args and args[0].startswith("-"):
-            option = args.pop(0)
-            if option in value_options and args:
-                args.pop(0)
-        if name == "ssh" and args:
-            args.pop(0)
-        return joined_command(args), "Bash", True
-    for index, word in enumerate(words[1:], 1):
-        if name in {"bash", "sh", "zsh"}:
-            matches = short_flag(word, "c")
-            inner_tool = "Bash"
-        else:
-            matches = word.lower() in ({"/c"} if name == "cmd" else {"-command", "-c"})
-            inner_tool = "cmd" if name == "cmd" else "PowerShell"
-        if matches and index + 1 < len(words):
-            inner = words[index + 1] if inner_tool == "Bash" else joined_command(words[index + 1:])
-            return inner, inner_tool, False
-    return "", "Bash", False
-
-
 def directory_target(words):
+    from shell_read import unquote
+
     for word in words[1:]:
         if word.lower().startswith(("-path:", "-literalpath:")):
             return unquote(word.split(":", 1)[1])
@@ -587,30 +743,47 @@ def directory_target(words):
     return "~" if len(words) == 1 else "$unresolved"
 
 
+def push_directory_target(words, tool_name):
+    args = words[1:]
+    if tool_name == "Bash" and args[:1] == ["--"]:
+        args = args[1:]
+    if len(args) == 1:
+        word = args[0]
+        if tool_name == "PowerShell" and word.lower().startswith(("-path:", "-literalpath:")):
+            return directory_target(words) or None
+        if not word.startswith("-") and (tool_name != "Bash" or not re.fullmatch(r"\+\d+", word)):
+            return word or None
+    elif len(args) == 2 and tool_name == "PowerShell" and args[0].lower() in {"-path", "-literalpath"}:
+        return args[1] or None
+    return None
+
+
+def changed_directory(target, cwd, remote):
+    if remote or target in (None, "-"):
+        return None
+    path = resolve_target(target, cwd)
+    return path if path is not None and os.path.isdir(path) else None
+
+
 def indirect_delete(words):
+    from shell_read import command_name, leading_words, xargs_arguments
+
     if words[0] == "find":
         if "-delete" in words:
-            return "find -delete"
+            return "find -delete", 0
         for index, word in enumerate(words[:-1]):
             if word in {"-exec", "-execdir"} and command_name(words[index + 1]) == "rm":
-                return f"find {word} rm"
+                return f"find {word} rm", index + 1
     if words[0] == "xargs":
-        args = words[1:]
-        value_options = {"-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s", "--arg-file", "--delimiter",
-                         "--eof", "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars"}
-        while args and args[0].startswith("-"):
-            option = args.pop(0)
-            if option == "--":
-                break
-            if option in value_options and args:
-                args.pop(0)
-        args = leading_words(args)
+        args = leading_words(xargs_arguments(words))
         if args and args[0] == "rm" and delete_targets(args) is not None:
-            return "xargs recursive rm"
+            return "xargs recursive rm", len(words) - len(args)
     return None
 
 
 def destructive_substitution(command):
+    from shell_read import command_words, leading_words, segments
+
     for match in re.finditer(r"(?=\$\(([^)]*)\)|`([^`]*)`)", command):
         inner = match[1] if match[1] is not None else match[2]
         for segment in segments(inner):
@@ -620,24 +793,228 @@ def destructive_substitution(command):
     return None
 
 
+def unread_git_kinds(words):
+    arguments, _, _ = git_arguments(words, None)
+    if not arguments:
+        return []
+    subcommand, *args = arguments
+    subcommand = subcommand.lower()
+    options, explicit_paths = split_at_separator(args)
+    return git_kinds(subcommand, args, options, explicit_paths, strict=False)
+
+
+def measurement_segment(segment, tool_name):
+    from shell_read import command_parts, command_words, syntax_segment
+
+    syntax, inserted = syntax_segment(segment, tool_name)
+    words = command_words(syntax, posix=tool_name == "Bash", keep_quotes=tool_name == "PowerShell")
+    return syntax, inserted, command_parts(words, tool_name)
+
+
+def measured_word_end(segment, syntax, inserted, index, tool_name):
+    from shell_read import argument_start, source_position
+
+    end = source_position(argument_start(syntax, index, tool_name), inserted)
+    return len(segment[:end].rstrip()) if end is not None else None
+
+
+def writes_document(words, segment):
+    from shell_read import redirections, skip_options
+
+    if words and words[0] == "tee":
+        files = words[1:]
+        skip_options(files, (), stop_at_separator=True)
+        return bool(files)
+    if words and words[0] == "cat":
+        return any(
+            operator[0] in {">", ">>"} and segment[start:operator.start()] in {"", "1", "&"}
+            and segment[operator.end():end].strip()
+            for start, end, operator in redirections(segment, "Bash")
+        )
+    return False
+
+
+def document_heredocs(command, parts, offset=0):
+    from shell_read import command_words, heredoc_bodies, leading_words, without_redirections
+
+    remaining = iter(parts)
+    header = next(remaining, None)
+    for body in heredoc_bodies(command):
+        while header and header[0] + len(header[1]) <= body.opener:
+            header = next(remaining, None)
+        if header is None:
+            return
+        position, segment = header
+        if position <= body.opener:
+            following = command[position + len(segment):].lstrip(" \t\r")
+            if following.startswith("|") and not following.startswith("||"):
+                continue
+            words = leading_words(command_words(without_redirections(segment, "Bash")))
+            if writes_document(words, segment):
+                yield body._replace(start=offset + body.start, body_end=offset + body.body_end, end=offset + body.end)
+
+
+def fallback_substitutions(command, tool_name, documents, offset=0):
+    from shell_read import substitutions
+
+    parts = []
+    expansions = []
+    cursor = 0
+    for body in documents:
+        start, end = body.start - offset, body.end - offset
+        parts.extend((command[cursor:start], re.sub(r"[^\r\n]", " ", command[start:end])))
+        cursor = end
+        if not body.quoted:
+            text = command[start:body.body_end - offset]
+            expansions.extend(
+                (body.start + left, body.start + right, inner)
+                for left, right, inner in substitutions(text, "Bash", heredoc=True)
+            )
+    parts.append(command[cursor:])
+    for left, right, inner in substitutions("".join(parts), tool_name):
+        yield offset + left, offset + right, command[right - len(inner) - 1:right - 1]
+    yield from expansions
+
+
+def rm_subcommand(occurrence, words, tool_name):
+    from shell_read import command_name, shell_characters, unquote
+
+    if occurrence.previous and command_name(unquote(occurrence.previous)) in RM_SUBCOMMANDS:
+        return True
+    if not words or words[0] not in RM_SUBCOMMANDS:
+        return False
+    # A nested command belongs to its own shell context.
+    prefix = occurrence.prefix.lstrip("({ \t")
+    depth = 0
+    for _, char, _ in shell_characters(prefix, tool_name):
+        if char in "({":
+            depth += 1
+        elif char in ")}" and depth:
+            depth -= 1
+    return depth == 0
+
+
+def unmeasured_occurrences(segment, tool_name, words, command_end, offset, reached, excluded):
+    from shell_read import command_words, syntax_segment, unread_occurrences, without_redirections
+
+    for occurrence in unread_occurrences(segment, tool_name, GUARDED_NAMES, words, command_end):
+        if offset + occurrence.end in reached or any(
+            start <= offset + occurrence.start < end for start, end in excluded
+        ):
+            continue
+        if occurrence.name == "rm" and rm_subcommand(occurrence, words, tool_name):
+            continue
+        tail, _ = syntax_segment(occurrence.arguments, tool_name)
+        if occurrence.name == "git":
+            tail = without_redirections(tail, tool_name)
+        args = command_words(tail, posix=tool_name == "Bash")
+        while args and args[-1] in (")", "}"):
+            args.pop()
+        words = [occurrence.name, *args]
+        if occurrence.name == "git":
+            kinds = unread_git_kinds(words)
+        else:
+            kinds = ["delete"] if delete_targets(words, tool_name) is not None else []
+        for kind in kinds:
+            detail = f"{occurrence.line}: {kind} not at a command position the guard can read, unmeasured"
+            yield kind, "unmeasured", detail
+
+
+def substitution_occurrences(command, tool_name, offset, children, reached, legacy, depth=0):
+    from shell_read import segments
+
+    if depth >= 20:
+        return
+    for start, _, inner in children:
+        inner_offset = start + (2 if command[start - offset:start - offset + 2] == "$(" else 1)
+        parts = list(segments(inner, tool_name, with_offsets=True))
+        inner_documents = list(document_heredocs(inner, parts, inner_offset)) if tool_name == "Bash" else []
+        nested = list(fallback_substitutions(inner, tool_name, inner_documents, inner_offset))
+        excluded = [(body.start, body.end) for body in inner_documents] + [(left, right) for left, right, _ in nested]
+        for start, segment in parts:
+            syntax, inserted, parsed = measurement_segment(segment, tool_name)
+            end = None
+            if legacy and parsed.words and parsed.words[0] == "rm" and delete_targets(parsed.words) is not None:
+                end = measured_word_end(segment, syntax, inserted, parsed.index, tool_name)
+            yield from unmeasured_occurrences(segment, tool_name, parsed.words, end, inner_offset + start, reached, excluded)
+        yield from substitution_occurrences(inner, tool_name, inner_offset, nested, reached, legacy, depth + 1)
+
+
+def bash_group_counts(segment, offset, children):
+    from shell_read import BASH_GROUP, shell_characters
+
+    head = BASH_GROUP.match(segment)
+    opens = head[0].count("(") if head else 0
+    if head and re.match(r"[^()\s]+\s*\)\s*\S", segment[head.end():]):
+        opens -= 1
+    tail = len(segment.rstrip(" \t)}"))
+    closes = 0
+    if tail < len(segment):
+        closes = sum(
+            char == ")" and index >= tail and not any(left <= offset + index < right for left, right, _ in children)
+            for index, char, _ in shell_characters(segment, "Bash")
+        )
+    return opens, closes
+
+
 def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
+    from shell_read import (
+        NESTED, command_parts, command_words, leading_words, nested_command,
+        segments, substitutions, without_redirections,
+    )
+
     measurements = []
+    unmeasured = []
     comments = []
     tokens = []
-    parts = list(segments(command, tool_name, comments))
-    substitution = destructive_substitution("; ".join(parts))
+    reached = set()
+    groups = []
+    location_stack = []
+    closes = 0
+    children = list(substitutions(command, tool_name))
+    parts = list(segments(command, tool_name, comments, with_offsets=True))
+    documents = list(document_heredocs(command, parts)) if tool_name == "Bash" else []
+    net_children = list(fallback_substitutions(command, tool_name, documents)) if documents else children
+    excluded = [(body.start, body.end) for body in documents] + [(left, right) for left, right, _ in net_children]
+    substitution = destructive_substitution("; ".join(part for _, part in parts))
     if substitution:
         location = " (target is remote)" if remote else ""
         measurements.append(("delete", "unmeasured", f"{substitution}: delete unmeasured{location}"))
-    for segment in parts:
-        words = leading_words(command_words(segment, posix=tool_name == "Bash"), tool_name)
+    for offset, segment in parts:
+        if tool_name == "Bash":
+            for _ in range(min(closes, len(groups))):
+                cwd, location_stack = groups.pop()
+            opens, closes = bash_group_counts(segment, offset, children)
+            groups.extend((cwd, location_stack.copy()) for _ in range(opens))
+        syntax, inserted, parsed = measurement_segment(segment, tool_name)
+        words = parsed.words
+        name = words[0] if words else None
+        if name == "git" or name in LOCATION_STACK_COMMANDS:
+            operands = without_redirections(syntax, tool_name)
+            if operands != syntax:
+                syntax = operands
+                raw_words = command_words(syntax, posix=tool_name == "Bash", keep_quotes=tool_name == "PowerShell")
+                parsed = command_parts(raw_words, tool_name)
+                words = parsed.words
+        indirect = indirect_delete(words) if words else None
+        if name not in NESTED:
+            index = parsed.index + (indirect[1] if indirect else 0)
+            end = measured_word_end(segment, syntax, inserted, index, tool_name) if words else None
+            if end is not None:
+                reached.add(offset + end)
+            if name == "git" and "rm" in words[1:]:
+                arguments, _, _ = git_arguments(words, None)
+                if arguments[:1] == ["rm"]:
+                    subcommand = index + len(words) - len(arguments)
+                    subcommand_end = measured_word_end(segment, syntax, inserted, subcommand, tool_name)
+                    if subcommand_end is not None:
+                        reached.add(offset + subcommand_end)
+            unmeasured.extend(unmeasured_occurrences(segment, tool_name, words, end, offset, reached, excluded))
         if not words:
             continue
-        name = words[0]
-        indirect = indirect_delete(words)
         if indirect:
             location = " (target is remote)" if remote else ""
-            measurements.append(("delete", "unmeasured", f"{segment}: {indirect}, delete unmeasured{location}"))
+            measurements.append(("delete", "unmeasured", f"{segment}: {indirect[0]}, delete unmeasured{location}"))
             continue
         if name in NESTED:
             inner, inner_tool, inner_remote = nested_command(words)
@@ -646,11 +1023,24 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                 measurements.extend((kind, count, f"{segment}: {detail}") for kind, count, detail in measured)
                 tokens.extend(inner_tokens)
             continue
-        if name in {"cd", "pushd", "set-location", "sl", "chdir"}:
-            target = directory_target(words)
-            cwd = resolve_target(target, cwd) if not remote and target != "-" else None
-            if cwd is not None and not remote and not os.path.isdir(cwd):
-                cwd = None
+        if name in {"cd", "set-location", "sl", "chdir"}:
+            cwd = changed_directory(directory_target(words), cwd, remote)
+            continue
+        if name in LOCATION_STACK_COMMANDS:
+            if name in LOCATION_PUSH_COMMANDS:
+                target = push_directory_target(words, tool_name)
+                destination = changed_directory(target, cwd, remote)
+                if destination is not None:
+                    location_stack.append(cwd)
+                    cwd = destination
+                    continue
+            else:
+                plain_pop = len(words) == 1 or (tool_name == "Bash" and words[1:] == ["--"])
+                if plain_pop and location_stack:
+                    cwd = location_stack.pop()
+                    continue
+            cwd = None
+            location_stack.clear()
             continue
         if name == "git":
             measured = measure_git(words, cwd, remote)
@@ -658,9 +1048,10 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                 prefix = len(" ".join(words)) + 2
                 detail = segment + ": " + "; ".join(detail[prefix:] for _, _, detail in measured)
                 measurements.extend((kind, count, detail) for kind, count, _ in measured)
-        elif name in {"rm", "ri", "rd", "rmdir", "del", "erase", "remove-item"}:
+        elif name in DELETE_NAMES:
             if tool_name != "Bash":
-                words = leading_words(command_words(segment, posix=False, split_lists=True), tool_name)
+                words = command_words(syntax, posix=False, split_lists=True, keep_quotes=tool_name == "PowerShell")
+                words = leading_words(words, tool_name)
             targets = delete_targets(words, tool_name)
             if targets is not None:
                 supplied = bool(targets)
@@ -679,7 +1070,8 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                 detail = f"{segment}: {count} files under {paths}"
                 measurements.append(("delete", count, detail))
     tokens.extend(TOKENS.findall("\n".join(comments)))
-    return measurements, tokens
+    unmeasured.extend(substitution_occurrences(command, tool_name, 0, net_children, reached, substitution))
+    return measurements + unmeasured, tokens
 
 
 def inspect_command(command, cwd, tool_name="Bash"):

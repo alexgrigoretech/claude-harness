@@ -1526,6 +1526,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
     harness_statusline = isinstance(statusline, dict) and statusline.get("command") == STATUSLINE_COMMAND
     statusline_enabled = machine.get("statusline", True)
     progress_line = machine.get("progress_line", True)
+    title_enabled = progress_line and statusline_enabled and statusline_available and machine.get("terminal_title", True)
     if statusline_enabled:
         if "statusLine" in settings and not harness_statusline:
             if installer is not None:
@@ -1548,7 +1549,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
         entry for entry in pre
         if not entry_mentions(
             entry,
-            ("codex-first-guard", "secret-guard", "codex_first_guard", "secret_guard", "draft_wrap_guard", "destructive_guard"),
+            ("codex-first-guard", "secret-guard", "codex_first_guard", "secret_guard", "draft_wrap_guard", "destructive_guard", "gh_account_guard", "command_guard"),
         )
     ]
     edit_hooks = []
@@ -1569,6 +1570,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
                 "hooks": [
                     command_hook(interpreter, hook_dir / "secret_guard.py"),
                     command_hook(interpreter, hook_dir / "destructive_guard.py"),
+                    command_hook(interpreter, hook_dir / "command_guard.py"),
                 ],
             },
         ]
@@ -1614,7 +1616,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
         post = []
     post = [
         entry for entry in post
-        if not entry_mentions(entry, ("context_save_nudge", "pr_brief_nudge"))
+        if not entry_mentions(entry, ("context_save_nudge", "pr_brief_nudge", "turn_progress"))
     ]
     if not nudge_disabled(machine.get("context_save_at")):
         post.append(
@@ -1629,6 +1631,13 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
             "hooks": [command_hook(interpreter, hook_dir / "pr_brief_nudge.py")],
         }
     )
+    if title_enabled:
+        post.append(
+            {
+                "matcher": "Bash|PowerShell",
+                "hooks": [command_hook(interpreter, hook_dir / "turn_progress.py")],
+            }
+        )
     hooks["PostToolUse"] = post
 
     for event in ("UserPromptSubmit", "Stop"):
@@ -1657,6 +1666,10 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
         union_list(permissions, "ask", asks)
 
     environment = ensure_dict(settings, "env")
+    if title_enabled:
+        environment["CLAUDE_CODE_DISABLE_TERMINAL_TITLE"] = "1"
+    elif environment.get("CLAUDE_CODE_DISABLE_TERMINAL_TITLE") == "1":
+        environment.pop("CLAUDE_CODE_DISABLE_TERMINAL_TITLE")
     machine_environment = desired.get("env")
     if isinstance(machine_environment, dict):
         for key, value in machine_environment.items():

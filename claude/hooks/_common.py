@@ -29,6 +29,27 @@ def hooks_home():
     return Path(os.environ.get("CLAUDE_HOOKS_HOME") or Path.home())
 
 
+def installed_tool(home, relative):
+    try:
+        record = json.loads((Path(home) / ".claude" / "local" / "installed.json").read_text(encoding="utf-8"))
+        folder = record.get("folder") if isinstance(record, dict) else None
+        if not isinstance(folder, str) or not Path(folder).is_absolute():
+            return None
+        tool = Path(folder) / relative
+        return tool.as_posix() if tool.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def comment_override(comments, marker):
+    pattern = re.compile(r"\s*" + re.escape(marker) + r":\s*(\S.*)", re.S)
+    for comment in comments:
+        match = pattern.match(comment)
+        if match:
+            return match[1].strip()
+    return None
+
+
 def validate_path_tail(tail):
     if tail.startswith(("/", "\\")) or Path(tail).is_absolute() or re.match(r"^[A-Za-z]:", tail):
         raise ValueError(f"anchored path must have a relative tail: {tail!r}")
@@ -78,14 +99,16 @@ def nudge_disabled(value):
     return isinstance(value, (int, float, bool)) and value == 0
 
 
-def emit_context(event_name, text, *, system_message=None):
+def emit_context(event_name, text, *, system_message=None, terminal_sequence=None):
     output = {"hookSpecificOutput": {
         "hookEventName": event_name,
         "additionalContext": text,
     }}
     if isinstance(system_message, str) and system_message:
         output["systemMessage"] = system_message
-    sys.stdout.write(json.dumps(output, ensure_ascii=False) + "\n")
+    if terminal_sequence is not None:
+        output["terminalSequence"] = terminal_sequence
+    sys.stdout.write(json.dumps(output, ensure_ascii=terminal_sequence is not None) + "\n")
 
 
 def hard_wrap_findings(text):
@@ -306,6 +329,27 @@ def append_jsonl(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("a", encoding="utf-8", newline="\n") as handle:
         handle.write(json.dumps(value, ensure_ascii=False) + "\n")
+
+
+def command_calls_allowed(home, payload, comments, marker, filename, calls):
+    if not calls:
+        return True
+    reason = comment_override(comments, marker)
+    if reason is None:
+        return False
+    try:
+        append_jsonl(home / ".claude" / filename, {
+            "timestamp": utc_timestamp(), "cwd": payload.get("cwd") or os.getcwd(),
+            "reason": reason, "calls": calls,
+        })
+    except (OSError, ValueError):
+        pass
+    return True
+
+
+def command_override_note(subject, marker, *, as_written=False):
+    qualifier = " as written" if as_written else ""
+    return f"If {subject} is really needed{qualifier}, append a comment: # {marker}: <reason>\n"
 
 
 def load_machine(home=None):

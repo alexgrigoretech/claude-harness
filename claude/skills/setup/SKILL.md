@@ -71,7 +71,7 @@ Show both before writing; they are short. When the local markdown already exists
 
 From the install folder named in `machine.md`, with the interpreter from step 2 in place of `python`: `python install.py --dry-run`, read every line, then the real run (through the `!` prefix where the permission classifier blocks config edits under `~/.claude`). On the first run after writing the json the dry run lists `~/.claude/local/machine.json` as a write, and `~/.claude/settings.json` too when the Codex answer changed the hook entries; `machine.local.md` is reported unchanged because the installer keeps the person's section, and a re-run with nothing new reports both unchanged.
 
-If the person agreed to git changes: `git config --global user.email <default>`; per folder, `git config --global includeIf."gitdir:<folder>/".path ~/.gitconfig-<label>` and a two-line `[user]` file at that path with the folder's email; then `gh auth switch --user <account>`. Confirm inside a repo of that folder with `git config user.email`. Never set a repo-local email and never pass `-c user.email`.
+If the person agreed to git changes: `git config --global user.email <default>`; per folder, `git config --global includeIf."gitdir:<folder>/".path ~/.gitconfig-<label>` and a two-line `[user]` file at that path with the folder's email; then `gh auth switch --user <account> # plain-gh-ok: default account at setup` (the command_guard hook refuses the switch without that comment). Confirm inside a repo of that folder with `git config user.email`. Never set a repo-local email and never pass `-c user.email`.
 
 ## 6. Report
 
