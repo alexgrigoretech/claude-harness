@@ -5049,6 +5049,52 @@ class TurnProgressTests(HookCase):
                 self.assert_title(self.event("Stop", **payload), "Claude ✓")
         self.assertFalse(self.progress.exists())
 
+    def test_stop_title_uses_main_repo_for_worktree(self):
+        repo = self.home / "mainrepo"
+        worktree = repo / ".claude" / "worktrees" / "feature-wt"
+        gitdir = repo / ".git" / "worktrees" / worktree.name
+        gitdir.mkdir(parents=True)
+        subfolder = worktree / "src"
+        subfolder.mkdir(parents=True)
+        for target in (str(gitdir), "../../../.git/worktrees/feature-wt"):
+            (worktree / ".git").write_text(f"gitdir: {target}\n", encoding="utf-8")
+            for cwd in (worktree, subfolder):
+                with self.subTest(target=target, cwd=cwd):
+                    self.assert_title(self.event("Stop", cwd=str(cwd)), "mainrepo ✓")
+
+    def test_stop_title_uses_repo_for_subfolder(self):
+        repo = self.home / "repo"
+        (repo / ".git").mkdir(parents=True)
+        cwd = repo / "src" / "deep"
+        cwd.mkdir(parents=True)
+        self.assert_title(self.event("Stop", cwd=str(cwd)), "repo ✓")
+
+    def test_stop_title_uses_bare_repo_for_worktree(self):
+        gitdir = self.home / "store.git" / "worktrees" / "wt"
+        gitdir.mkdir(parents=True)
+        worktree = self.home / "wt"
+        worktree.mkdir()
+        (worktree / ".git").write_text(f"gitdir: {gitdir}\n", encoding="utf-8")
+        self.assert_title(self.event("Stop", cwd=str(worktree)), "store ✓")
+
+    def test_stop_title_uses_submodule_folder(self):
+        repo = self.home / "repo"
+        (repo / ".git" / "modules" / "sub").mkdir(parents=True)
+        submodule = repo / "sub"
+        cwd = submodule / "src"
+        cwd.mkdir(parents=True)
+        (submodule / ".git").write_text("gitdir: ../.git/modules/sub\n", encoding="utf-8")
+        self.assert_title(self.event("Stop", cwd=str(cwd)), "sub ✓")
+
+    def test_stop_title_uses_folder_for_damaged_git_file(self):
+        repo = self.home / "repo"
+        cwd = repo / "src"
+        cwd.mkdir(parents=True)
+        for contents in (b"garbage\n", b"gitdir: \n", b"\xff\n"):
+            with self.subTest(contents=contents):
+                (repo / ".git").write_bytes(contents)
+                self.assert_title(self.event("Stop", cwd=str(cwd)), "repo ✓")
+
     def test_prompt_title_preserves_context_and_uses_ascii_only_when_enabled(self):
         import shlex
         import turn_progress

@@ -36,7 +36,7 @@ DEFAULT_REVIEWERS = [
                 sys.executable,
                 str(Path(__file__).with_name("agy_llm.py")),
                 "--model",
-                "gemini-3.8-flash-low",
+                "gemini-4-carbon-low",
             ]
         ),
         "stdin": True,

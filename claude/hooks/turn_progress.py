@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+from stat import S_ISLNK, S_ISREG
 from statistics import median
 import sys
 import time
@@ -271,6 +272,38 @@ def log_finished(log, key, state):
         return
 
 
+def project_name(cwd):
+    if not isinstance(cwd, str) or not cwd:
+        return ""
+    start = Path(cwd)
+    try:
+        for folder in (start, *start.parents):
+            git = folder / ".git"
+            try:
+                mode = git.lstat().st_mode
+            except FileNotFoundError:
+                continue
+            try:
+                if S_ISLNK(mode):
+                    mode = git.stat().st_mode
+                if not S_ISREG(mode):
+                    return folder.name
+                with git.open("rb") as handle:
+                    line = handle.readline().decode("utf-8").rstrip("\r\n")
+            except (OSError, ValueError):
+                return folder.name
+            prefix, _, target = line.partition(" ")
+            if prefix == "gitdir:" and target.strip() and "\0" not in target:
+                gitdir = (folder / target).resolve()
+                if gitdir.parent.name == "worktrees":
+                    common = gitdir.parent.parent
+                    return common.parent.name if common.name == ".git" else common.name.removesuffix(".git")
+            return folder.name
+    except (OSError, ValueError):
+        pass
+    return start.name
+
+
 def clean_title(name):
     name = "".join(char for char in name if unicodedata.category(char) not in ("Cc", "Cf", "Cs"))
     return " ".join(name.split())
@@ -298,7 +331,7 @@ def terminal_sequence(path, cwd, state):
         try:
             base = path.read_text(encoding="utf-8")
         except FileNotFoundError:
-            base = Path(cwd).name if isinstance(cwd, str) and cwd else ""
+            base = project_name(cwd)
         title = title_text(clean_title(base) or "Claude", state, int(now()))
         return "\x1b]2;" + title + "\x07"
     except Exception:
