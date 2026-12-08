@@ -2709,7 +2709,7 @@ class GhAccountGuardTests(HookCase):
         ):
             with self.subTest(command=command):
                 self.assert_refused(self.invoke(command), arguments)
-        self.assert_silent(self.invoke("cat > note.md <<'EOF'\nrun gh pr list later\nEOF"))
+        self.assert_silent(self.invoke("cat <<'EOF'\nrun gh pr list later\nEOF"))
 
     def test_multiple_calls_in_order(self):
         self.assert_refused(self.invoke("gh pr list; gh run list", "PowerShell"), "pr list", "run list")
@@ -2985,7 +2985,7 @@ class CodexRunGuardTests(InstalledCommandGuardCase):
             f"python tools/codex_run.py exec {flag}repo . {flag}prompt b.md {flag}out o.md {flag}log l.log",
             f"ssh host 'codex exec {flag}full-auto x'", f"wsl -e codex exec {flag}full-auto x",
             f'echo "codex exec {flag}full-auto"', 'grep -n "codex exec" notes.md',
-            f"cat > notes.md <<'EOF'\ncodex exec {flag}full-auto x\nEOF",
+            f"cat <<'EOF'\ncodex exec {flag}full-auto x\nEOF",
             f"codex.txt exec {flag}full-auto -",
         ):
             with self.subTest(command=command):
@@ -3056,7 +3056,7 @@ class BrowserGuardTests(InstalledCommandGuardCase):
             ("Bash", f"git log chrome {flag}headless"),
             ("Bash", f"ssh host 'google-chrome {flag}headless {flag}dump-dom https://example.test'"),
             ("Bash", f"node script.js {flag}headless"),
-            ("Bash", f"cat > notes.md <<'EOF'\nchrome {flag}headless\nEOF"),
+            ("Bash", f"cat <<'EOF'\nchrome {flag}headless\nEOF"),
         ):
             with self.subTest(tool=tool, command=command):
                 self.assert_silent(self.invoke(command, tool))
@@ -3261,6 +3261,245 @@ class BrowserGuardTests(InstalledCommandGuardCase):
     def test_without_installed_renderer(self):
         self.configure(())
         self.assert_silent(self.invoke(f"chromium {'-' * 2}headless"))
+
+
+class HeredocWriteGuardTests(InstalledCommandGuardCase):
+    def assert_refused(self, result, kind):
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("heredoc-write-guard:"), result.stderr)
+        self.assertIn(kind, result.stderr.splitlines()[0])
+        self.assertIn("Write tool", result.stderr)
+        self.assertIn("# heredoc-write-ok: <reason>", result.stderr)
+
+    def check_table(self, rows):
+        for tool, command, kind in rows:
+            with self.subTest(tool=tool, command=command):
+                result = self.invoke(command, tool)
+                if kind is None:
+                    self.assert_silent(result)
+                else:
+                    self.assert_refused(result, kind)
+
+    def test_bash_heredoc_outputs(self):
+        self.check_table(("Bash", header + "\nprint(1)\nEOF\n", "heredoc to a file") for header in (
+            "cat > .scratch/x.py <<'EOF'", "cat <<EOF > notes.md", "cat >> notes.md <<'EOF'",
+            "tee .scratch/x.py <<'EOF' >/dev/null", "tee -a notes.md <<EOF", 'sort <<"EOF" > notes.md',
+            "python - <<'EOF' > out.txt", "cat <<EOF 1>notes.md", "cat <<EOF >| notes.md",
+            "cat <<EOF &> notes.md", "cat <<EOF &>>notes.md",
+            f"tee {'-' * 2} -fixture <<EOF",
+        ))
+        self.check_table((
+            ("Bash", "cat <<-'EOF' > notes.md\n\ttext\n\tEOF", "heredoc to a file"),
+            ("Bash", 'echo "$(cat <<EOF > notes.md\ntext\nEOF\n)"', "heredoc to a file"),
+            ("Bash", "cat <<EOF >& notes.md\nx\nEOF", "heredoc to a file"),
+            ("Bash", "cat <<EOF >&2\nx\nEOF", None),
+            ("Bash", "cat <<EOF >&9\nx\nEOF", None),
+            ("Bash", "cat <<EOF >&-\nx\nEOF", None),
+        ))
+        self.check_table(("Bash", header + "\nalpha\nEOF", None) for header in (
+            "cat <<'EOF' 3>notes.md", "python tool.py <<'EOF' 2>run.log", "sort <<EOF 2>/dev/null",
+            "cat <<EOF > /dev/stdout", "cat <<EOF >| /dev/stderr", "tee /dev/null <<EOF",
+        ))
+
+    def test_bash_heredoc_pipelines(self):
+        self.check_table(("Bash", header + "\nhello\nEOF", "heredoc to a file") for header in (
+            "cat <<'EOF' | tee notes.md",
+            "cat <<EOF | sudo tee -a notes.md >/dev/null",
+            "cat <<EOF | sort | tee notes.md",
+            "cat <<EOF | sort | grep hello > notes.md",
+        ))
+        self.check_table((
+            "Bash", header + "\nopen('f', 'w').write('x')\nEOF", "interpreter heredoc that writes files",
+        ) for header in (
+            "cat <<'EOF' | python -", "cat <<'EOF' | sed s/a/b/ | python -",
+            "cat <<'EOF' | tee notes.md | python -", "cat <<'EOF' | git commit -F - | python -",
+        ))
+        flag = "-" * 2
+        self.check_table(("Bash", command, None) for command in (
+            "cat <<'EOF' | grep hello\nhello\nEOF",
+            "cat <<'EOF' | git commit -F -\nsubject\nEOF",
+            f"cat <<'EOF' | gh pr create {flag}body-file -\nbody\nEOF",
+            "cat <<'EOF' | tee /dev/null\nhello\nEOF",
+            "cat <<'EOF' | tee /dev/stdout\nhello\nEOF",
+            "cat <<'EOF' | grep a | python -\nprint('a')\nEOF",
+            "cat <<EOF || tee notes.md\nhello\nEOF",
+            "cat <<EOF | sort < fixture.txt | tee notes.md\nhello\nEOF",
+        ))
+
+    def test_bash_group_heredoc_outputs(self):
+        self.check_table(("Bash", command, "heredoc to a file") for command in (
+            "{ cat <<EOF\nhello\nEOF\n} > notes.md",
+            "( cat <<EOF\nhello\nEOF\n) > notes.md",
+            "{ cat <<'EOF'\nx\nEOF\n} | tee notes.md",
+            "( cat <<EOF\nx\nEOF\n) >> notes.md",
+            "{ cat <<EOF\nx\nEOF\n} 1>| notes.md",
+            "( cat <<EOF\nx\nEOF\n) &>> notes.md",
+            "{ (cat <<EOF\nx\nEOF\n); } > notes.md",
+            "{ cat <<EOF\nbody\nEOF\n} | sort > notes.md",
+            "{ cat <<EOF\nbody\nEOF\n} | sort | tee notes.md",
+            "{ cat <<EOF\nx\nEOF\n} >& notes.md",
+            "{ (echo hi); cat <<EOF\nx\nEOF\n} > notes.md",
+        ))
+        self.check_table(("Bash", command, None) for command in (
+            "{ cat <<EOF\nx\nEOF\n} 2>err.log",
+            "( cat <<EOF\nx\nEOF\n)",
+            "{ cat <<EOF\nx\nEOF\n} > /dev/null",
+            "{ git commit -F - <<EOF\nsubject\nEOF\n} > log.txt",
+            "{ cat <<EOF | git commit -F -\nsubject\nEOF\n} > log.txt",
+            "{ cat <<EOF\nx\nEOF\n} | tee /dev/stdout",
+            "{ cat <<EOF\nx\nEOF\n}; tee notes.md",
+            "{ cat <<EOF\nbody\nEOF\n} | sort | grep b",
+            "(echo hi) ; cat <<EOF\nx\nEOF",
+        ))
+
+    def test_interpreter_heredocs(self):
+        self.check_table((
+            "Bash", f"{header}\n{body}\nEOF", "interpreter heredoc that writes files",
+        ) for header, body in (
+            ("python - <<'EOF'", "from pathlib import Path\np = Path('a.css'); s = p.read_text(encoding='utf-8')\n"
+             "p.write_text(s.replace('a', 'b'), encoding='utf-8')"),
+            ("python3 - <<'EOF'", "open('a.txt', 'w').write('x')"),
+            ("python - <<'EOF'", "f = open('a.txt', 'r+')\nf.write('x')"),
+            ("python <<EOF", "open('a.txt', 'rb+')"),
+            ("python <<EOF", "open('a.txt', '+r')"),
+            ("python <<EOF", "open('a.txt', mode='r+')"),
+            ("python3.11 - alpha <<EOF", 'open("a.txt", mode="wb")'),
+            ("py <<EOF", "p.open('a+')"),
+            ("python <<EOF", "files.open('a.txt', 'x')"),
+            ("python.exe <<EOF", "os.rename('a', 'b')"),
+            ("uv run python <<EOF", "shutil.copy2('a', 'b')"),
+            ("node <<EOF", "require('fs').appendFile('a', 'b', () => {})"),
+        ))
+
+    def test_multiline_interpreter_arguments(self):
+        self.check_table((tool, command, f"multi-line {kind} that writes files") for tool, command, kind in (
+            ("Bash", 'cd alpha && python -c "\nfrom pathlib import Path\nPath(\'b.md\').write_text(\'x\')"', "python -c"),
+            ("Bash", 'node -e "\nrequire(\'fs\').writeFileSync(\'a\', \'b\')"', "node -e"),
+            ("Bash", 'node -r fixture -e "\nrequire(\'fs\').writeFileSync(\'a\', \'b\')"', "node -e"),
+            ("PowerShell", 'python -c "\nfrom pathlib import Path\nPath(\'b.md\').write_text(\'x\')"', "python -c"),
+            ("PowerShell", 'uv run python.exe -X utf8 -c "\nopen(\'a\', \'x\')"', "python -c"),
+            ("PowerShell", 'python -c "\nopen(`"a`", `"w`")"', "python -c"),
+            ("PowerShell", "python -c '\nopen(''a'', ''w'')'", "python -c"),
+            ("Bash", 'py -3.11 -c "\nos.replace(\'a\', \'b\')"', "python -c"),
+        ))
+
+    def test_powershell_here_string_writes(self):
+        self.check_table(("PowerShell", command, "here-string to a file") for command in (
+            "@'\ntext\n'@ | Set-Content -Encoding utf8 notes.md",
+            "Add-Content -Path notes.md -Encoding utf8 -Value @'\ntext\n'@",
+            '[IO.File]::WriteAllText(\'notes.md\', @"\ntext\n"@)',
+            "[System.IO.File]::WriteAllLines('notes.md', @'\ntext\n'@)",
+            "[IO.File]::AppendAllText('notes.md', @'\ntext\n'@)",
+            "@'\ntext\n'@ |\n Out-File notes.md", "@'\ntext\n'@ >> notes.md",
+            "@'\ntext\n'@ | # fixture\nSet-Content notes.md",
+            "@'\ntext\n'@ | sc notes.md", "ac notes.md @'\ntext\n'@",
+        ))
+        self.check_table((
+            ("PowerShell", "@'\nopen('notes.md', 'a').write('x')\n'@ | python -", "interpreter here-string that writes files"),
+        ))
+
+    def test_powershell_here_string_variables(self):
+        self.check_table(("PowerShell", command, "here-string to a file") for command in (
+            "$x = @'\nhi\n'@\nSet-Content f.txt $x",
+            "$x = @'\nhi\n'@; $x | Out-File -Encoding utf8 f.txt",
+            '$body = @"\nhi\n"@\n[IO.File]::WriteAllText(\'f.txt\', $body)',
+            "$x = @'\nhi\n'@\nAdd-Content -Path f.txt -Value $x",
+            "$script:x = @'\nhi\n'@; $SCRIPT:X > f.txt",
+            "$global:x=@'\nhi\n'@; [System.IO.File]::AppendAllText('f.txt',$global:x)",
+            "$x = @'\nhi\n'@; Out-File f.txt -InputObject $x",
+            "$x = @'\nhi\n'@; $x = Set-Content -Path f.txt -Value:$x",
+        ))
+        self.check_table(("PowerShell", command, None) for command in (
+            "$code = @'\nusing System;\n'@; Add-Type $code",
+            "$msg = @'\nsubject\n'@; git commit -q -m $msg",
+            "$x = @'\nhi\n'@; $x = 'one line'; Set-Content f.txt $x",
+            "$x = @'\nhi\n'@; $X = 'one line'; $x | Out-File f.txt",
+            "$x = @'\nf.txt\n'@; Set-Content $x 'one line'",
+            "$x = @'\nf.txt\n'@; Set-Content -Path $x -Value 'one line'",
+            "$x = @'\nhi\n'@; Set-Content f.txt '$x'",
+            "$x = @'\nf.txt\n'@; Write-Output 'one line' > $x",
+            "$x = @'\nopen('f.txt', 'w')\n'@; python -c $x",
+        ))
+
+    def test_messages_and_read_only_calls(self):
+        flag = "-" * 2
+        self.check_table((tool, command, None) for tool, command in (
+            ("Bash", "git commit -q -F - <<'EOF'\nsubject\nEOF"),
+            ("Bash", 'git commit -m "$(cat <<\'EOF\'\nsubject\nEOF\n)"'),
+            ("Bash", f"git tag -a alpha {flag}file=- <<EOF\nsubject\nEOF"),
+            ("PowerShell", "git commit -q -m @'\nsubject\n'@"),
+            ("Bash", f"gh pr create {flag}title t {flag}body-file - <<'EOF'\nbody\nEOF"),
+            ("PowerShell", f"python ghx.py issue comment 3 {flag}body @'\nbody\n'@"),
+            ("Bash", "ssh vps 'bash -s' <<'EOF'\ncat > remote.txt <<END\ntext\nEND\nEOF"),
+            ("Bash", "python - <<'EOF'\nimport json\nprint(json.load(open('a.json'))['k'])\nEOF"),
+            ("Bash", 'python -c "\nprint(\'alpha\')" | sort'),
+            ("Bash", 'python -c "open(\'a\',\'w\').write(\'x\')"'),
+            ("Bash", 'python -c "print(1)"\nprintf \'p.write_text(x)\''),
+            ("Bash", 'node -e "\nconsole.log(\'writeFile(\')"'),
+            ("Bash", 'echo "use cat <<EOF to write"'),
+            ("Bash", "cat <<'EOF'\nprint(1)\nEOF"),
+            ("Bash", "cat <<< 'text' > notes.md"),
+            ("Bash", "python - <<'EOF' 2>&1\nimport sys\nsys.stdout.write('alpha')\nEOF"),
+            ("Bash", "cat <<EOF >/dev/null | sort > notes.md\ntext\nEOF"),
+            ("Bash", "cat <<EOF 3>&4\ntext\nEOF\necho ready > notes.md"),
+            ("Bash", "tee -a <<EOF\ntext\nEOF"),
+            ("Bash", "python - <<EOF\n# p.write_text('x')\nprint(\"open('a', 'w')\")\nEOF"),
+            ("PowerShell", "$code = @'\nusing System;\n'@; Add-Type $code"),
+            ("PowerShell", "@'\nprint('alpha')\n'@ | python -"),
+            ("PowerShell", "@'\ntext\n'@ > $null; Write-Output ready > notes.md"),
+            ("PowerShell", "@'\ntext\n'@ > /dev/stderr"),
+            ("PowerShell", "Write-Output \"@'\ntext\n'@ | Set-Content notes.md\""),
+        ))
+        self.check_table(
+            ("Bash", f"{name} <<'EOF'\ncat > notes.md\nEOF", None)
+            for name in ("psql", "duckdb", "sqlite3", "mysql", "bash", "sh")
+        )
+
+    def test_malformed_input_and_comments(self):
+        self.assert_refused(self.invoke("cat > notes.md <<EOF\ntext"), "heredoc to a file")
+        self.assert_refused(self.invoke("cat > notes.md <<EOF"), "heredoc to a file")
+        self.assert_refused(self.invoke("Set-Content notes.md @'\ntext", "PowerShell"), "here-string to a file")
+        self.assert_silent(self.invoke('echo "cat > notes.md <<EOF\ntext'))
+        self.assert_silent(self.invoke("# cat > notes.md <<EOF\ntext"))
+        self.assert_silent(self.invoke("# Set-Content notes.md @'\ntext", "PowerShell"))
+
+    def test_override_uses_shell_comments(self):
+        command = "cat > .scratch/x.py <<'EOF'\n# heredoc-write-ok: body\nprint(1)\nEOF\n"
+        self.assert_refused(self.invoke(command), "heredoc to a file")
+        self.assert_silent(self.invoke(command + "# heredoc-write-ok: fixture"))
+        self.assert_override_log("heredoc-write-log.jsonl", "fixture", ["cat > .scratch/x.py (heredoc)"])
+
+    def test_combines_with_gh_in_policy_order(self):
+        self.configure(("ghx.py",))
+        (self.home / ".claude" / "local" / "machine.json").write_text(
+            json.dumps({"gh_accounts": {"default": "fixture-login"}}), encoding="utf-8",
+        )
+        result = self.invoke("cat > notes.md <<EOF\ntext\nEOF\ngh pr list")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        github, heredoc = result.stderr.split("\n\n")
+        self.assertTrue(github.startswith("gh-account-guard:"))
+        self.assertTrue(heredoc.startswith("heredoc-write-guard:"))
+
+    def test_imports_only_the_matching_policy(self):
+        script = (
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import command_guard\n"
+            "status = command_guard.main()\n"
+            "print(json.dumps([name for name, _ in command_guard.POLICIES if name in sys.modules]))\n"
+            "raise SystemExit(status)\n"
+        )
+        for command, modules in (("git status", []), ("gh pr list", ["gh_account_guard"]),
+                                 ('python -c "print(1)"\necho ready', [])):
+            with self.subTest(command=command):
+                payload = {"tool_name": "Bash", "tool_input": {"command": command}}
+                result = subprocess.run(
+                    [sys.executable, "-c", script, str(HOOK_DIR)],
+                    input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+                    env=dict(os.environ, CLAUDE_HOOKS_HOME=str(self.home)), timeout=scaled(10), check=False,
+                )
+                self.assertEqual((result.returncode, result.stderr), (0, ""), result.stdout)
+                self.assertEqual(json.loads(result.stdout), modules)
 
 
 class SecretGuardTests(HookCase):
@@ -11630,7 +11869,7 @@ class InstallerTests(unittest.TestCase):
         for output in (self.base / "manifest-publish.zip", self.base / "manifest-publish-directory"):
             result = self.run_bundle(copied, output)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertIn("(100 files)", result.stdout)
+            self.assertIn("(101 files)", result.stdout)
             if output.suffix == ".zip":
                 with zipfile.ZipFile(output) as archive:
                     self.assertNotIn("MANIFEST.txt", archive.namelist())

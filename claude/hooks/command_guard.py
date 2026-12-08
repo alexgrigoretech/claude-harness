@@ -14,6 +14,12 @@ POLICIES = tuple((module, re.compile(pattern, re.I)) for module, pattern in (
         r"\b(?:chrome|msedge|google[- ]chrome(?:-stable)?|chromium(?:-browser)?|"
         r"microsoft(?:-|[\\\x60]? )edge(?:-stable)?)\b",
     ),
+    (
+        "heredoc_write_guard",
+        r"""<<|@['"][ \t]*\r?\n|\bnode(?:\.exe)?\b[^\r\n]*?[ \t]+-e\b|"""
+        r"""\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\b[^\r\n]*?[ \t]+-c[ \t]*"""
+        r"""(?:"(?:[\\`][^\r\n]|[^"\\`\r\n])*[\\`]?|'[^'\r\n]*)\r?\n""",
+    ),
 ))
 CANDIDATE = re.compile("|".join(pattern.pattern for _, pattern in POLICIES), re.I)
 
