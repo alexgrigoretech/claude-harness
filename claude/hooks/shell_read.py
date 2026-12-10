@@ -49,6 +49,17 @@ HEREDOC = re.compile(
 SHELL_MARK = re.compile(r"""\$\(|['"`()#\\]""")
 SUBSTITUTION_MARKER = re.compile(r"\x00[0-9]+\x00")
 REDIRECTION = re.compile(r"<<<|<<-?|>>|<>|[<>][&|]?")
+HERE_OPENER = re.compile(r"""(?<![^\s(])@(['"])[ \t]*\r?\n""")
+
+
+def here_string_close(command, index, tool_name):
+    if tool_name != "PowerShell" or not (opener := HERE_OPENER.match(command, index)):
+        return None
+    closing = command.find("\n" + opener[1] + "@", opener.end() - 1)
+    # A substitution can contain a line that looks like a closer.
+    if closing < 0 or (opener[1] == '"' and command.find("$(", opener.end(), closing) >= 0):
+        return None
+    return closing + 1
 
 
 def shell_characters(command, tool_name, *, start=0, comments=True):
@@ -65,6 +76,10 @@ def shell_characters(command, tool_name, *, start=0, comments=True):
                 quote = None
         elif char in "\"'":
             quote = char
+        elif char == "@" and (closing := here_string_close(command, index, tool_name)) is not None:
+            yield index, char, None
+            index = closing + 1
+            continue
         elif comments and char == "#" and (index == 0 or command[index - 1].isspace()):
             newline = command.find("\n", index)
             end = newline if newline >= 0 else len(command)
@@ -230,11 +245,24 @@ def split_commas(segment):
     return "".join(result)
 
 
+def without_here_string_quotes(segment):
+    result = None
+    for index, char in enumerate(segment):
+        if char == "@" and (closing := here_string_close(segment, index, "PowerShell")) is not None:
+            if result is None:
+                result = list(segment)
+            start = index + 1
+            end = closing + 1
+            result[start:end] = segment[start:end].replace("'", " ").replace('"', " ")
+    return "".join(result) if result is not None else segment
+
+
 def command_words(segment, posix=True, split_lists=False, *, keep_quotes=False):
     if split_lists:
         segment = split_commas(segment)
+    text = without_here_string_quotes(segment) if not posix and "@" in segment else segment
     try:
-        words = shlex.split(segment, posix=posix)
+        words = shlex.split(text, posix=posix)
     except ValueError:
         words = segment.split()
     if not posix and not keep_quotes:
@@ -515,11 +543,18 @@ def substitutions(command, tool_name, *, heredoc=False):
     quote = None
     stack = []
     cursor = 0
+    here_close = -1
     for match in SHELL_MARK.finditer(command):
         start = match.start()
         if start < cursor:
             continue
         mark = match[0]
+        if start < here_close and not stack and mark in {"'", '"'}:
+            continue
+        if quote is None and not stack and mark in {"'", '"'} and start and command[start - 1] == "@":
+            closing = here_string_close(command, start - 1, tool_name)
+            if closing is not None:
+                here_close = closing
         if mark == escape and quote != "'":
             cursor = start + 2
         elif quote == "'":

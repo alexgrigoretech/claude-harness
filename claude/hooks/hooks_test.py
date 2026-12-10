@@ -1180,6 +1180,91 @@ class DestructiveGuardTests(HookCase):
         self.assertIn("confirm-delete=2 does not match the measured 3", result.stderr)
         self.assertEqual(len(list(directory.iterdir())), 3)
 
+    def test_powershell_delete_after_here_string_with_odd_quotes(self):
+        directory = self.files("alpha", count=2)
+        for command in (
+            "$m = @'\nit's fine\n'@; Remove-Item -Recurse -Force alpha",
+            '$m = @"\nsay "hi\n"@; Remove-Item -Recurse -Force alpha',
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command, "PowerShell")
+                self.assert_count(result, "delete", 2)
+                self.assertIn(f"2 files under {directory.as_posix()}", result.stderr)
+
+    def test_powershell_nested_delete_in_here_string_with_odd_quotes(self):
+        self.files("alpha", count=2)
+        command = 'pwsh -Command @"\nsay "hi\nRemove-Item -Recurse -Force alpha\n"@'
+        result = self.invoke(command, "PowerShell")
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn("confirm-delete=", result.stderr)
+
+    def test_powershell_delete_after_nested_here_string_with_odd_quotes(self):
+        self.files("alpha", count=2)
+        command = 'pwsh -Command @"\nsay "hi\n"@; Remove-Item -Recurse -Force alpha'
+        self.assert_count(self.invoke(command, "PowerShell"), "delete", 2)
+
+    def test_powershell_delete_text_in_write_output_here_string_with_odd_quotes(self):
+        self.files("alpha", count=2)
+        command = 'Write-Output @"\nsay "hi\nRemove-Item -Recurse -Force alpha\n"@'
+        self.assert_allowed(self.invoke(command, "PowerShell"))
+
+    def test_powershell_expandable_here_string_closer_inside_substitution(self):
+        self.init_repo()
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        self.files("alpha", count=2)
+        for action, kind in (
+            ("Remove-Item -Recurse -Force alpha", "delete"),
+            ("git reset --hard", "discard"),
+        ):
+            with self.subTest(action=action):
+                command = f"""@"\n$(Get-Date; '\n"@\n'; {action})\n"@"""
+                self.assert_count(self.invoke(command, "PowerShell"), kind, "unmeasured")
+
+    def test_powershell_expandable_here_string_with_substitution_and_odd_quotes(self):
+        self.files("alpha", count=2)
+        command = '$m = @"\ncost is $5 and $(Get-Date) says "now\n"@; Remove-Item -Recurse -Force alpha'
+        self.assert_allowed(self.invoke(command, "PowerShell"))
+
+    def test_powershell_here_string_body_verdicts(self):
+        self.init_repo()
+        self.commit("next")
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        self.files("alpha", count=2)
+        for command in (
+            "$m = @'\nrm -rf alpha\n'@; Write-Output $m",
+            "$m = @'\nRemove-Item -Recurse -Force alpha\n'@; Write-Output $m",
+            "git commit -q -m @'\nfix\n\ngit reset --hard HEAD~1\n'@",
+            '$m = @"\ngit clean -fdx\n"@; Write-Output $m',
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command, "PowerShell"))
+        for command, kind in (
+            ('$m = @"\n$(Remove-Item -Recurse -Force alpha)\n"@', "delete"),
+            ('git commit -m @"\n$(git reset --hard)\n"@', "discard"),
+            ("pwsh -Command @'\nRemove-Item -Recurse -Force alpha\n'@", "delete"),
+            ("cmd /c pwsh -c @'\nRemove-Item -Recurse -Force alpha\n'@", "delete"),
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command, "PowerShell"), kind, "unmeasured")
+
+    def test_powershell_here_string_fallback_verdicts(self):
+        self.init_repo()
+        (self.base / "tracked.txt").write_text("modified\n", encoding="utf-8")
+        self.files("alpha", count=2)
+        for command in (
+            "Write-Output a@'\nx'; Remove-Item -Recurse -Force alpha",
+            "Write-Output a=@'\n'\nRemove-Item -Recurse -Force alpha",
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command, "PowerShell"), "delete", 2)
+        for command in (
+            "$m =@'\nit's\n'@; Remove-Item -Recurse -Force alpha",
+            "@'\nx\ngit reset --hard",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command, "PowerShell"))
+        self.assert_count(self.invoke("@'\nx\n '@\ngit reset --hard", "PowerShell"), "discard", 1)
+
     def test_wrappers_and_assignments_keep_destructive_counts(self):
         self.files()
         self.init_repo()
@@ -1604,6 +1689,20 @@ class DestructiveGuardTests(HookCase):
         self.assert_allowed(self.invoke("git clean -fnd"))
         self.assertEqual(len(list((self.base / "build").iterdir())), 2)
 
+    def test_powershell_nested_git_clean_with_here_string_main_verdicts(self):
+        self.init_repo()
+        self.files("alpha", count=2)
+        for body in ('it\'s "x" # c ; | `', "it's"):
+            with self.subTest(body=body):
+                command = f"bash -c 'git clean -fd' @'\n{body}\n'@"
+                self.assert_count(self.invoke(command, "PowerShell"), "delete", 1)
+
+    def test_powershell_nested_git_clean_with_here_string_without_body_quotes(self):
+        self.init_repo()
+        self.files("alpha", count=2)
+        command = "bash -c 'git clean -fd' @'\nx\n'@"
+        self.assert_count(self.invoke(command, "PowerShell"), "delete", 1)
+
     def test_git_clean_honours_C_and_force_flag_groups(self):
         self.init_repo()
         (self.base / "one.txt").write_text("one", encoding="utf-8")
@@ -1969,6 +2068,13 @@ class DestructiveGuardTests(HookCase):
         self.git("push", "-qu", "origin", "main")
         self.git("update-ref", "refs/heads/main", initial)
         return remote
+
+    def test_powershell_force_push_after_here_string_with_odd_quotes(self):
+        self.force_push_fixture()
+        command = "git commit -q -m @'\nit's a fix\n'@; git push --force origin main"
+        result = self.invoke(command, "PowerShell")
+        self.assert_count(result, "overwrite", 1)
+        self.assertIn("overwrites 1 commits on origin/main", result.stderr)
 
     def test_force_push_requires_overwrite_count(self):
         self.force_push_fixture()
@@ -2749,6 +2855,31 @@ class DestructiveGuardTests(HookCase):
 
 
 class ShellReadTests(unittest.TestCase):
+    def test_powershell_word_split_keeps_quoted_script_before_here_string(self):
+        from shell_read import command_words
+
+        text = "pwsh -Command 'Write-Output 1' @'\nit's\n'@"
+        self.assertEqual(
+            command_words(text, posix=False, keep_quotes=True),
+            ["pwsh", "-Command", "'Write-Output 1'", "@", "it", "s", "@"],
+        )
+
+    def test_powershell_segments_after_here_string_with_odd_quotes(self):
+        from shell_read import segments
+
+        suffix = "Remove-Item -Recurse -Force alpha"
+        for text in ("$m = @'\nit's fine\n'@", '$m = @"\nsay "hi\n"@'):
+            for newline in ("\n", "\r\n"):
+                with self.subTest(text=text, newline=newline):
+                    here_string = text.replace("\n", newline)
+                    self.assertEqual(list(segments(f"{here_string}; {suffix}", "PowerShell")), [here_string, suffix])
+
+    def test_bash_here_string_like_text(self):
+        from shell_read import segments
+
+        text = "$m = @'\nit's fine\n'@; Remove-Item -Recurse -Force alpha"
+        self.assertEqual(list(segments(text, "Bash")), ["$m = @'\nit's fine", "'@; Remove-Item -Recurse -Force alpha"])
+
     def test_unquoted_occurrences(self):
         from shell_read import command_occurrences, without_heredocs
 
@@ -2888,6 +3019,22 @@ class GhAccountGuardTests(HookCase):
             )
             self.assertEqual(result.stderr.count(message), 1)
             self.assertEqual(result.stderr.splitlines()[-2], message)
+
+    def test_powershell_gh_after_here_string_with_odd_quotes(self):
+        command = "$m = @'\nit's fine\n'@; gh pr list"
+        self.assert_refused(self.invoke(command, "PowerShell"), "pr list")
+
+    def test_powershell_nested_gh_in_here_string_with_odd_quotes(self):
+        command = 'pwsh -Command @"\nsay "hi\ngh pr list\n"@'
+        self.assert_refused(self.invoke(command, "PowerShell"), "pr list @")
+
+    def test_powershell_remote_gh_in_here_string_with_odd_quotes(self):
+        command = "ssh fixture pwsh -c @'\nit's\ngh pr list\n'@"
+        self.assert_silent(self.invoke(command, "PowerShell"))
+
+    def test_powershell_here_string_body_verdicts(self):
+        self.assert_refused(self.invoke('$m = @"\n$(gh pr list)\n"@', "PowerShell"), "pr list")
+        self.assert_refused(self.invoke("pwsh -Command @'\ngh pr list\n'@", "PowerShell"), "pr list @")
 
     def test_refused_calls(self):
         flag = "-" * 2
@@ -3326,6 +3473,10 @@ class BrowserGuardTests(InstalledCommandGuardCase):
         self.assertIn("Missing here: " + " ".join(missing) + "\n", result.stderr)
         self.assertIn("# raw-browser-ok: <reason>", result.stderr)
 
+    def test_powershell_here_string_with_unfinished_substitution(self):
+        command = '@"\n$(foo\n"@\nchrome.exe --headless --screenshot x'
+        self.assert_refused(self.invoke(command, "PowerShell"), self.flags)
+
     def test_incomplete_launches(self):
         flag = "-" * 2
         for tool, command, missing in (
@@ -3749,6 +3900,10 @@ class HeredocWriteGuardTests(InstalledCommandGuardCase):
         self.check_table((
             ("PowerShell", "@'\nopen('notes.md', 'a').write('x')\n'@ | python -", "interpreter here-string that writes files"),
         ))
+
+    def test_powershell_here_string_write_with_odd_quotes(self):
+        command = "@'\nit's text\n'@ | Set-Content -Encoding utf8 notes.md"
+        self.assert_refused(self.invoke(command, "PowerShell"), "here-string to a file")
 
     def test_powershell_here_string_variables(self):
         self.check_table(("PowerShell", command, "here-string to a file") for command in (
