@@ -1,8 +1,9 @@
 """Refuse file writes made with multi-line shell arguments or input."""
 
+import os
 import re
 
-from _common import command_calls_allowed, command_override_note
+from _common import append_jsonl, command_calls_allowed, command_override_note, utc_timestamp
 from shell_read import (
     POWERSHELL_ASSIGNMENT, command_parts, command_words, executable_spelling, heredoc_bodies, invocations, leading_words,
     local_invocations, redirections, segments, shell_characters, skip_options,
@@ -473,12 +474,24 @@ def check(command, tool_name, payload, home):
     shell = invocations(command, tool_name)
     if inline:
         inline_writes(shell, bodies, writes)
-    if command_calls_allowed(home, payload, shell.comments, OVERRIDE, "heredoc-write-log.jsonl",
-                             [call for _, call in writes]):
+    calls = [call for _, call in writes]
+    if command_calls_allowed(home, payload, shell.comments, OVERRIDE, "heredoc-write-log.jsonl", calls):
         return None
-    kinds = ", ".join(dict.fromkeys(kind for kind, _ in writes))
+    kinds = list(dict.fromkeys(kind for kind, _ in writes))
+    session = payload.get("session_id")
+    try:
+        append_jsonl(home / ".claude" / "heredoc-write-refused.jsonl", {
+            "timestamp": utc_timestamp(),
+            "cwd": payload.get("cwd") or os.getcwd(),
+            "session": session if isinstance(session, str) else None,
+            "tool": tool_name,
+            "kinds": kinds,
+            "calls": calls,
+        })
+    except (OSError, ValueError):
+        pass
     return (
-        f"heredoc-write-guard: blocked a file write through the shell ({kinds}).\n"
+        f"heredoc-write-guard: blocked a file write through the shell ({', '.join(kinds)}).\n"
         "Text sent through shell quoting can break on quotes, backticks or code fences, "
         "and the failure also skips whatever was chained after it.\n"
         "Use the Write tool to put the file or patch script in the project's .scratch/ folder "

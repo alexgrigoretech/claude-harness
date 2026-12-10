@@ -3264,12 +3264,58 @@ class BrowserGuardTests(InstalledCommandGuardCase):
 
 
 class HeredocWriteGuardTests(InstalledCommandGuardCase):
+    def invoke(self, command, tool="Bash", session_id=None):
+        if session_id is None:
+            return super().invoke(command, tool)
+        return self.run_hook("command_guard.py", {
+            "tool_name": tool, "tool_input": {"command": command}, "cwd": "/work/alpha", "session_id": session_id,
+        })
+
     def assert_refused(self, result, kind):
         self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
         self.assertTrue(result.stderr.startswith("heredoc-write-guard:"), result.stderr)
         self.assertIn(kind, result.stderr.splitlines()[0])
         self.assertIn("Write tool", result.stderr)
         self.assertIn("# heredoc-write-ok: <reason>", result.stderr)
+
+    def read_refusal_row(self):
+        path = self.home / ".claude" / "heredoc-write-refused.jsonl"
+        row, = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+        return row
+
+    def test_bash_refusal_log(self):
+        result = self.invoke("cat > notes.md <<'EOF'\nx\nEOF", session_id="fixture")
+        self.assert_refused(result, "heredoc to a file")
+        row = self.read_refusal_row()
+        self.assertEqual(set(row), {"timestamp", "cwd", "session", "tool", "kinds", "calls"})
+        self.assertEqual(datetime.datetime.fromisoformat(row["timestamp"]).utcoffset(), datetime.timedelta(0))
+        self.assertEqual((row["cwd"], row["session"], row["tool"]), ("/work/alpha", "fixture", "Bash"))
+        self.assertEqual(row["kinds"], ["heredoc to a file"])
+        self.assertEqual(row["calls"], ["cat > notes.md (heredoc)"])
+
+    def test_powershell_refusal_log(self):
+        result = self.invoke("@'\nx\n'@ | Set-Content notes.md", "PowerShell", session_id=1)
+        self.assert_refused(result, "here-string to a file")
+        row = self.read_refusal_row()
+        self.assertEqual(row["tool"], "PowerShell")
+        self.assertIsNone(row["session"])
+
+    def test_allowed_and_overridden_commands_do_not_log_refusals(self):
+        path = self.home / ".claude" / "heredoc-write-refused.jsonl"
+        self.assert_silent(self.invoke("git commit -q -F - <<'EOF'\nsubject\nEOF"))
+        self.assertFalse(path.exists())
+        self.assert_silent(self.invoke("cat > .scratch/x.py <<'EOF'\nx\nEOF\n# heredoc-write-ok: fixture"))
+        self.assertFalse(path.exists())
+        self.assert_override_log("heredoc-write-log.jsonl", "fixture", ["cat > .scratch/x.py (heredoc)"])
+
+    def test_unwritable_refusal_log_keeps_refusal(self):
+        command = "cat > notes.md <<'EOF'\nx\nEOF"
+        expected = self.invoke(command)
+        self.assert_refused(expected, "heredoc to a file")
+        self.configure(self.tools)
+        (self.home / ".claude" / "heredoc-write-refused.jsonl").mkdir()
+        result = self.invoke(command)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (2, "", expected.stderr))
 
     def check_table(self, rows):
         for tool, command, kind in rows:
