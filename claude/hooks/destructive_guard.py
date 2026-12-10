@@ -11,9 +11,12 @@ from collections import namedtuple
 from _common import read_payload
 
 
+AMEND_PATTERN = r"\bgit\b[\s\S]*\bcommit\b[\s\S]*--am"
+AMEND_CANDIDATE = re.compile(AMEND_PATTERN, re.I)
 CANDIDATE = re.compile(
     r"\b(?:rm|ri|rd|rmdir|del|erase|Remove-Item)\b|"
-    r"\bgit\b[\s\S]*\b(?:clean|reset|branch|push|checkout|restore|stash)\b|\bfind\b[\s\S]*\s-delete\b", re.I
+    r"\bgit\b[\s\S]*\b(?:clean|reset|branch|push|checkout|restore|stash)\b|\bfind\b[\s\S]*\s-delete\b|"
+    + AMEND_PATTERN, re.I
 )
 TOKENS = re.compile(r"confirm-(delete|discard|drop|overwrite)=(\S+)")
 KINDS = ("delete", "discard", "drop", "overwrite")
@@ -45,8 +48,19 @@ GIT_CONTEXT_FLAGS = {
     "--bare", "--no-replace-objects", "--literal-pathspecs", "--glob-pathspecs",
     "--noglob-pathspecs", "--icase-pathspecs",
 }
+AMEND_SHARED_REF_SUBCOMMANDS = {"push", "update-ref", "symbolic-ref"}
+AMEND_INVALIDATING_SUBCOMMANDS = {
+    "commit", "checkout", "switch", "reset", "merge", "rebase", "cherry-pick", "pull", "revert", "am",
+} | AMEND_SHARED_REF_SUBCOMMANDS
+COMMIT_VALUE_OPTIONS = {
+    "--file", "--author", "--date", "--message", "--reedit-message", "--reuse-message", "--fixup",
+    "--squash", "--trailer", "--template", "--cleanup", "--pathspec-from-file",
+}
+AMEND_OPTIONS = {"--am", "--ame", "--amen", "--amend"}
 GIT_OPERAND_LIMIT = 12
 PushPlan = namedtuple("PushPlan", "kinds remote changes ref_count prune bulk")
+AmendInvalidations = namedtuple("AmendInvalidations", "locations resolved")
+AmendLocation = namedtuple("AmendLocation", "worktree common_dir")
 
 
 def __getattr__(name):
@@ -597,7 +611,55 @@ def git_arguments(words, cwd):
     return arguments, cwd, git_options
 
 
-def git_kinds(subcommand, args, options, explicit_paths, *, strict=True, plan=None):
+def commit_amends(args):
+    words = iter(args)
+    for word in words:
+        if word == "--":
+            break
+        if word in AMEND_OPTIONS:
+            return True
+        if word.startswith("--"):
+            if "=" not in word and any(option.startswith(word) for option in COMMIT_VALUE_OPTIONS):
+                next(words, None)
+        elif word.startswith("-"):
+            for index, flag in enumerate(word[1:], 1):
+                if flag in "Su":
+                    break
+                if flag in "FmcCt":
+                    if index == len(word) - 1:
+                        next(words, None)
+                    break
+    return False
+
+
+def amend_count(cwd, detail, git_options):
+    head = git_run(cwd, ["rev-parse", "--verify", "--quiet", "HEAD"], git_options)
+    if head.returncode == 1 and not head.stderr:
+        refs = git_run(cwd, ["for-each-ref", "--format=%(refname)", "refs/heads"], git_options)
+        if refs.returncode or refs.stderr:
+            raise GitFailure()
+        return [("overwrite", 0, f"{detail}: 0 (unborn HEAD)")]
+    if head.returncode or not head.stdout.strip():
+        raise GitFailure()
+    refs = git_output(cwd, ["for-each-ref", "--sort=refname", "--contains", head.stdout.strip(),
+                            "--format=%(refname)%09%(symref)%09%(HEAD)%09%(upstream)",
+                            "refs/heads", "refs/remotes"], git_options)
+    upstream = None
+    tracking = []
+    for line in refs.splitlines():
+        ref, symref, current, tracked = (line + "\t\t\t").split("\t")[:4]
+        if ref.startswith("refs/remotes/") and not (symref and ref.endswith("/HEAD")):
+            tracking.append(ref)
+        elif current == "*":
+            upstream = tracked
+    if not tracking:
+        return [("overwrite", 0, f"{detail}: 0 remote tracking branches contain HEAD")]
+    branch = (upstream if upstream in tracking else tracking[0]).removeprefix("refs/remotes/")
+    return [("overwrite", 1, f"{detail}: amends a commit that is already on {branch}; "
+                             "a pushed commit gets a follow-up commit instead")]
+
+
+def git_kinds(subcommand, args, options, explicit_paths, *, strict=True, plan=None, allow_amend=True):
     from shell_read import short_flag
 
     kinds = []
@@ -632,10 +694,53 @@ def git_kinds(subcommand, args, options, explicit_paths, *, strict=True, plan=No
         plan = plan or push_plan(args, options)
         if plan:
             kinds = plan.kinds
+    elif subcommand == "commit" and allow_amend and commit_amends(args):
+        kinds = ["overwrite"]
     return kinds
 
 
-def measure_git(words, cwd, remote=False):
+def resolve_amend_location(location, resolved):
+    if location is None:
+        return None
+    if location not in resolved:
+        cwd, git_options = location
+        resolved[location] = None
+        try:
+            result = git_run(cwd, ["rev-parse", "--show-toplevel", "--git-common-dir"], git_options)
+        except (GitFailure, NotRepository):
+            pass
+        else:
+            paths = result.stdout.splitlines()
+            if not result.returncode and len(paths) == 2 and all(path.strip() for path in paths):
+                worktree, common_dir = (os.path.normcase(os.path.realpath(os.path.join(cwd, path))) for path in paths)
+                resolved[location] = AmendLocation(worktree, common_dir)
+    return resolved[location]
+
+
+def amend_locations_match(prior, current, shared_refs):
+    if prior is None:
+        return True
+    if shared_refs:
+        return prior.common_dir == current.common_dir
+    return prior.worktree == current.worktree
+
+
+def record_amend_invalidation(cwd, git_options, amend_invalidations, check_amend, shared_refs):
+    location = (os.path.realpath(cwd), tuple(git_options)) if cwd is not None else None
+    locations, resolved = amend_invalidations
+    already_invalidated = False
+    if check_amend and location is not None:
+        current = resolve_amend_location(location, resolved)
+        if current is None:
+            already_invalidated = bool(locations)
+        else:
+            already_invalidated = any(amend_locations_match(resolve_amend_location(prior, resolved), current, shared)
+                                      for prior, shared in locations)
+    locations.add((location, shared_refs))
+    return already_invalidated
+
+
+def measure_git(words, cwd, remote=False, *, amend_invalidations=None, allow_amend=True, measure=True):
     from shell_read import short_flag
 
     arguments, cwd, git_options = git_arguments(words, None if remote else cwd)
@@ -646,10 +751,15 @@ def measure_git(words, cwd, remote=False):
     options, explicit_paths = split_at_separator(args)
     if subcommand == "checkout":
         options = checkout_operands(options, explicit_paths)
-    plan = push_plan(args, options) if subcommand == "push" else None
-    if subcommand == "push" and plan is None:
-        return []
-    kinds = git_kinds(subcommand, args, options, explicit_paths, plan=plan)
+    plan = push_plan(args, options) if measure and subcommand == "push" else None
+    kinds = []
+    if measure and (subcommand != "push" or plan is not None):
+        kinds = git_kinds(subcommand, args, options, explicit_paths, plan=plan, allow_amend=allow_amend)
+    amend_invalidated = False
+    if allow_amend and amend_invalidations is not None and subcommand in AMEND_INVALIDATING_SUBCOMMANDS:
+        amend_invalidated = record_amend_invalidation(cwd, git_options, amend_invalidations,
+                                                      check_amend=subcommand == "commit" and bool(kinds),
+                                                      shared_refs=subcommand in AMEND_SHARED_REF_SUBCOMMANDS)
     if not kinds:
         return []
     detail = " ".join(words)
@@ -661,6 +771,11 @@ def measure_git(words, cwd, remote=False):
         location = "target is remote" if remote else "working directory is unmeasured"
         return [(kind, "unmeasured", f"{detail}: {kind} unmeasured ({location})") for kind in kinds]
     try:
+        if subcommand == "commit":
+            if amend_invalidated:
+                return [("overwrite", "unmeasured", f"{detail}: amend unmeasured "
+                         "(an earlier command in the line changes HEAD or what is pushed)")]
+            return amend_count(cwd, detail, git_options)
         if subcommand == "clean":
             flags = []
             for word in options:
@@ -793,14 +908,14 @@ def destructive_substitution(command):
     return None
 
 
-def unread_git_kinds(words):
+def unread_git_kinds(words, allow_amend):
     arguments, _, _ = git_arguments(words, None)
     if not arguments:
         return []
     subcommand, *args = arguments
     subcommand = subcommand.lower()
     options, explicit_paths = split_at_separator(args)
-    return git_kinds(subcommand, args, options, explicit_paths, strict=False)
+    return git_kinds(subcommand, args, options, explicit_paths, strict=False, allow_amend=allow_amend)
 
 
 def measurement_segment(segment, tool_name):
@@ -834,7 +949,7 @@ def writes_document(words, segment):
     return False
 
 
-def document_heredocs(command, parts, offset=0):
+def document_heredocs(command, parts, offset=0, *, commit_messages=False):
     from shell_read import command_words, heredoc_bodies, leading_words, without_redirections
 
     remaining = iter(parts)
@@ -847,10 +962,15 @@ def document_heredocs(command, parts, offset=0):
         position, segment = header
         if position <= body.opener:
             following = command[position + len(segment):].lstrip(" \t\r")
-            if following.startswith("|") and not following.startswith("||"):
+            if not commit_messages and following.startswith("|") and not following.startswith("||"):
                 continue
             words = leading_words(command_words(without_redirections(segment, "Bash")))
-            if writes_document(words, segment):
+            if commit_messages:
+                arguments, _, _ = git_arguments(words, None) if words[:1] == ["git"] else ([], None, None)
+                document = arguments[:1] == ["commit"]
+            else:
+                document = writes_document(words, segment)
+            if document:
                 yield body._replace(start=offset + body.start, body_end=offset + body.body_end, end=offset + body.end)
 
 
@@ -894,7 +1014,7 @@ def rm_subcommand(occurrence, words, tool_name):
     return depth == 0
 
 
-def unmeasured_occurrences(segment, tool_name, words, command_end, offset, reached, excluded):
+def unmeasured_occurrences(segment, tool_name, words, command_end, offset, reached, excluded, allow_amend):
     from shell_read import command_words, syntax_segment, unread_occurrences, without_redirections
 
     for occurrence in unread_occurrences(segment, tool_name, GUARDED_NAMES, words, command_end):
@@ -912,7 +1032,7 @@ def unmeasured_occurrences(segment, tool_name, words, command_end, offset, reach
             args.pop()
         words = [occurrence.name, *args]
         if occurrence.name == "git":
-            kinds = unread_git_kinds(words)
+            kinds = unread_git_kinds(words, allow_amend)
         else:
             kinds = ["delete"] if delete_targets(words, tool_name) is not None else []
         for kind in kinds:
@@ -920,24 +1040,30 @@ def unmeasured_occurrences(segment, tool_name, words, command_end, offset, reach
             yield kind, "unmeasured", detail
 
 
-def substitution_occurrences(command, tool_name, offset, children, reached, legacy, depth=0):
-    from shell_read import segments
+def substitution_occurrences(command, tool_name, offset, children, reached, legacy, amend_bodies, depth=0):
+    from shell_read import heredoc_bodies, segments
 
     if depth >= 20:
         return
     for start, _, inner in children:
+        allow_amend = amend_bodies is not None and not in_heredoc(start, amend_bodies)
         inner_offset = start + (2 if command[start - offset:start - offset + 2] == "$(" else 1)
         parts = list(segments(inner, tool_name, with_offsets=True))
         inner_documents = list(document_heredocs(inner, parts, inner_offset)) if tool_name == "Bash" else []
         nested = list(fallback_substitutions(inner, tool_name, inner_documents, inner_offset))
         excluded = [(body.start, body.end) for body in inner_documents] + [(left, right) for left, right, _ in nested]
+        bodies = [(inner_offset + body.start, inner_offset + body.end)
+                  for body in heredoc_bodies(inner)] if allow_amend and tool_name == "Bash" else []
         for start, segment in parts:
             syntax, inserted, parsed = measurement_segment(segment, tool_name)
             end = None
             if legacy and parsed.words and parsed.words[0] == "rm" and delete_targets(parsed.words) is not None:
                 end = measured_word_end(segment, syntax, inserted, parsed.index, tool_name)
-            yield from unmeasured_occurrences(segment, tool_name, parsed.words, end, inner_offset + start, reached, excluded)
-        yield from substitution_occurrences(inner, tool_name, inner_offset, nested, reached, legacy, depth + 1)
+            position = inner_offset + start
+            yield from unmeasured_occurrences(segment, tool_name, parsed.words, end, position, reached, excluded,
+                                              allow_amend and not in_heredoc(position, bodies))
+        yield from substitution_occurrences(inner, tool_name, inner_offset, nested, reached, legacy,
+                                            bodies if allow_amend else None, depth + 1)
 
 
 def bash_group_counts(segment, offset, children):
@@ -957,10 +1083,14 @@ def bash_group_counts(segment, offset, children):
     return opens, closes
 
 
-def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
+def in_heredoc(offset, bodies):
+    return any(start <= offset < end for start, end in bodies)
+
+
+def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0, amend_invalidations=None, *, measure=True):
     from shell_read import (
-        NESTED, command_parts, command_words, leading_words, nested_command,
-        segments, substitutions, without_redirections,
+        NESTED, command_name, command_parts, command_words, heredoc_bodies, leading_words, nested_command,
+        segments, substitutions, without_heredocs, without_redirections, xargs_arguments,
     )
 
     measurements = []
@@ -971,21 +1101,44 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
     groups = []
     location_stack = []
     closes = 0
+    if depth == 0 and AMEND_CANDIDATE.search(command):
+        amend_invalidations = AmendInvalidations(set(), {})
+    amend_bodies = []
+    if tool_name == "Bash" and amend_invalidations is not None:
+        amend_bodies = [(body.start, body.end) for body in heredoc_bodies(command)]
     children = list(substitutions(command, tool_name))
     parts = list(segments(command, tool_name, comments, with_offsets=True))
+    commit_messages = list(document_heredocs(command, parts, commit_messages=True)) if amend_bodies else []
+    if commit_messages:
+        masked = command
+        for body in commit_messages:
+            blank = re.sub(r"[^\r\n]", " ", command[body.start:body.end])
+            masked = masked[:body.start] + blank + masked[body.end:]
+        comments.clear()
+        parts = list(segments(masked, tool_name, comments, with_offsets=True))
+        children = list(substitutions(masked, tool_name))
     documents = list(document_heredocs(command, parts)) if tool_name == "Bash" else []
+    if commit_messages:
+        documents = sorted([*documents, *commit_messages])
     net_children = list(fallback_substitutions(command, tool_name, documents)) if documents else children
     excluded = [(body.start, body.end) for body in documents] + [(left, right) for left, right, _ in net_children]
-    substitution = destructive_substitution("; ".join(part for _, part in parts))
+    expansions = iter(sorted(net_children)) if amend_invalidations is not None else iter(())
+    expansion = next(expansions, None)
+    substitution = destructive_substitution("; ".join(part for _, part in parts)) if measure else None
     if substitution:
         location = " (target is remote)" if remote else ""
         measurements.append(("delete", "unmeasured", f"{substitution}: delete unmeasured{location}"))
     for offset, segment in parts:
+        allow_amend = amend_invalidations is not None and not in_heredoc(offset, amend_bodies)
         if tool_name == "Bash":
             for _ in range(min(closes, len(groups))):
                 cwd, location_stack = groups.pop()
             opens, closes = bash_group_counts(segment, offset, children)
             groups.extend((cwd, location_stack.copy()) for _ in range(opens))
+        while expansion and expansion[0] < offset + len(segment):
+            if depth < 20 and "git" in expansion[2].lower() and not in_heredoc(expansion[0], amend_bodies):
+                measure_command(expansion[2], cwd, tool_name, remote, depth + 1, amend_invalidations, measure=False)
+            expansion = next(expansions, None)
         syntax, inserted, parsed = measurement_segment(segment, tool_name)
         words = parsed.words
         name = words[0] if words else None
@@ -996,8 +1149,8 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                 raw_words = command_words(syntax, posix=tool_name == "Bash", keep_quotes=tool_name == "PowerShell")
                 parsed = command_parts(raw_words, tool_name)
                 words = parsed.words
-        indirect = indirect_delete(words) if words else None
-        if name not in NESTED:
+        indirect = indirect_delete(words) if measure and words else None
+        if measure and name not in NESTED:
             index = parsed.index + (indirect[1] if indirect else 0)
             end = measured_word_end(segment, syntax, inserted, index, tool_name) if words else None
             if end is not None:
@@ -1009,7 +1162,7 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                     subcommand_end = measured_word_end(segment, syntax, inserted, subcommand, tool_name)
                     if subcommand_end is not None:
                         reached.add(offset + subcommand_end)
-            unmeasured.extend(unmeasured_occurrences(segment, tool_name, words, end, offset, reached, excluded))
+            unmeasured.extend(unmeasured_occurrences(segment, tool_name, words, end, offset, reached, excluded, allow_amend))
         if not words:
             continue
         if indirect:
@@ -1018,10 +1171,13 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
             continue
         if name in NESTED:
             inner, inner_tool, inner_remote = nested_command(words)
-            if inner and CANDIDATE.search(inner) and depth < 20:
-                measured, inner_tokens = measure_command(inner, cwd, inner_tool, remote or inner_remote, depth + 1)
-                measurements.extend((kind, count, f"{segment}: {detail}") for kind, count, detail in measured)
-                tokens.extend(inner_tokens)
+            if inner and depth < 20:
+                measure_inner = measure and CANDIDATE.search(inner) is not None
+                if measure_inner or (allow_amend and "git" in inner.lower()):
+                    measured, inner_tokens = measure_command(inner, cwd, inner_tool, remote or inner_remote, depth + 1,
+                                                             amend_invalidations if allow_amend else None, measure=measure_inner)
+                    measurements.extend((kind, count, f"{segment}: {detail}") for kind, count, detail in measured)
+                    tokens.extend(inner_tokens)
             continue
         if name in {"cd", "set-location", "sl", "chdir"}:
             cwd = changed_directory(directory_target(words), cwd, remote)
@@ -1043,12 +1199,17 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
             location_stack.clear()
             continue
         if name == "git":
-            measured = measure_git(words, cwd, remote)
+            measured = measure_git(words, cwd, remote, amend_invalidations=amend_invalidations,
+                                   allow_amend=allow_amend, measure=measure)
             if measured:
                 prefix = len(" ".join(words)) + 2
                 detail = segment + ": " + "; ".join(detail[prefix:] for _, _, detail in measured)
                 measurements.extend((kind, count, detail) for kind, count, _ in measured)
-        elif name in DELETE_NAMES:
+        elif not measure and allow_amend and name == "xargs":
+            arguments = xargs_arguments(words)
+            if arguments and command_name(arguments[0]) == "git":
+                measure_git(arguments, None, amend_invalidations=amend_invalidations, measure=False)
+        elif measure and name in DELETE_NAMES:
             if tool_name != "Bash":
                 words = command_words(syntax, posix=False, split_lists=True, keep_quotes=tool_name == "PowerShell")
                 words = leading_words(words, tool_name)
@@ -1069,8 +1230,14 @@ def measure_command(command, cwd, tool_name="Bash", remote=False, depth=0):
                     count, paths = measure_delete(targets, cwd, recursive_glob=tool_name == "cmd" and name in {"del", "erase"})
                 detail = f"{segment}: {count} files under {paths}"
                 measurements.append(("delete", count, detail))
+    if not measure:
+        return [], []
+    if amend_bodies:
+        comments = []
+        list(segments(without_heredocs(command), tool_name, comments))
     tokens.extend(TOKENS.findall("\n".join(comments)))
-    unmeasured.extend(substitution_occurrences(command, tool_name, 0, net_children, reached, substitution))
+    unmeasured.extend(substitution_occurrences(command, tool_name, 0, net_children, reached, substitution,
+                                               amend_bodies if amend_invalidations is not None else None))
     return measurements + unmeasured, tokens
 
 

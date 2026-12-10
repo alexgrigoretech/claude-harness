@@ -1143,17 +1143,18 @@ class DestructiveGuardTests(HookCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout.strip()
 
-    def init_repo(self):
-        self.git("init", "-q", "-b", "main")
-        self.git("config", "user.name", "Test")
-        self.git("config", "user.email", "test@example.invalid")
-        self.git("config", "core.hooksPath", "")
-        self.commit("initial")
+    def init_repo(self, cwd=None):
+        self.git("init", "-q", "-b", "main", cwd=cwd)
+        self.git("config", "user.name", "Test", cwd=cwd)
+        self.git("config", "user.email", "test@example.invalid", cwd=cwd)
+        self.git("config", "core.hooksPath", "", cwd=cwd)
+        self.commit("initial", cwd=cwd)
 
-    def commit(self, content):
-        (self.base / "tracked.txt").write_text(content + "\n", encoding="utf-8")
-        self.git("add", "tracked.txt")
-        self.git("commit", "-qm", content)
+    def commit(self, content, cwd=None):
+        cwd = cwd or self.base
+        (cwd / "tracked.txt").write_text(content + "\n", encoding="utf-8")
+        self.git("add", "tracked.txt", cwd=cwd)
+        self.git("commit", "-qm", content, cwd=cwd)
 
     def test_non_destructive_and_non_shell_tools_pass(self):
         self.assert_allowed(self.invoke("echo ready"))
@@ -1981,6 +1982,311 @@ class DestructiveGuardTests(HookCase):
                 self.assert_count(result, "overwrite", 1)
                 self.assertIn("overwrites 1 commits on origin/main", result.stderr)
                 self.assert_allowed(self.invoke(command + " # confirm-overwrite=1"))
+
+    def test_amend_pushed_head_requires_overwrite_count(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        repo = self.base.as_posix()
+        amend = "git commit --amend --no-edit"
+        detail = "amends a commit that is already on origin/main; a pushed commit gets a follow-up commit instead"
+        commands = (
+            (amend, "Bash", self.base, amend),
+            ("git add notes.md && git commit -q --amend --no-edit", "Bash", self.base, "git commit -q --amend --no-edit"),
+            (f'cd "{repo}" && git commit --amend -m x', "Bash", self.home, "git commit --amend -m x"),
+            (f'pushd "{repo}" && {amend}', "Bash", self.home, amend),
+            (f'git -C "{repo}" commit --amend -m x', "Bash", self.home, None),
+            (f'git -c core.quotepath=false --git-dir="{repo}/.git" commit --amend', "Bash", self.home, None),
+            ("git add notes.md; git commit -q --amend -m x", "PowerShell", self.base, "git commit -q --amend -m x"),
+            ("git add notes.md; git commit -q --amend -F notes.md 2>&1 | Select-String x", "PowerShell", self.base,
+             "git commit -q --amend -F notes.md 2>&1"),
+            ('git commit -q --amend -m "$(git log -1 --format=%B | sed -n 1p)"', "Bash", self.base, None),
+            ("git commit --amend -F - <<'EOF'\nx\nEOF", "Bash", self.base, "git commit --amend -F - <<'EOF'"),
+            ("git commit --amend -F - <<'EOF'\n# confirm-overwrite=1\nEOF", "Bash", self.base,
+             "git commit --amend -F - <<'EOF'"),
+            *((f"git commit {option}", "Bash", self.base, None) for option in ("--am", "--ame", "--amen")),
+        )
+        for command, tool, cwd, invocation in commands:
+            with self.subTest(command=command):
+                result = self.invoke(command, tool, cwd)
+                self.assert_count(result, "overwrite", 1)
+                self.assertIn(f"- {invocation or command}: {detail}\n", result.stderr)
+        self.assert_allowed(self.invoke(amend + " # confirm-overwrite=1"))
+        result = self.invoke(amend + " # confirm-overwrite=2")
+        self.assert_count(result, "overwrite", 1)
+        self.assertIn(f"- {amend}: {detail}\n", result.stderr)
+        self.assertIn("confirm-overwrite=2 does not match the measured 1\n", result.stderr)
+
+    def test_amend_pushed_head_finds_containing_ref_and_prefers_upstream(self):
+        self.init_repo()
+        self.git("remote", "add", "origin", str(self.base / "remote.git"))
+        self.git("update-ref", "refs/remotes/origin/zeta", "HEAD")
+        self.commit("next")
+        self.git("update-ref", "refs/remotes/origin/alpha", "HEAD")
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/alpha")
+        self.git("reset", "-q", "--hard", "HEAD~1")
+        self.git("branch", "--set-upstream-to", "origin/zeta")
+        command = "git commit --amend --no-edit"
+        for checkout, tracking in (
+            (None, "origin/zeta"), (("--detach", "HEAD"), "origin/alpha"),
+            (("--no-track", "-b", "fixture", "origin/zeta"), "origin/alpha"),
+        ):
+            with self.subTest(checkout=checkout):
+                if checkout:
+                    self.git("checkout", "-q", *checkout)
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", 1)
+                self.assertIn(f"- {command}: amends a commit that is already on {tracking}; "
+                              "a pushed commit gets a follow-up commit instead\n", result.stderr)
+
+    def test_amend_unpushed_head_and_unborn_head_pass_silently(self):
+        command = "git commit --amend --no-edit"
+        with mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(REPO)}):
+            self.assert_allowed(self.invoke(command))
+        self.git("init", "-q", "-b", "main")
+        self.assert_allowed(self.invoke(command))
+        self.init_repo()
+        self.assert_allowed(self.invoke(command))
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit("local")
+        self.assert_allowed(self.invoke(command))
+        self.assert_allowed(self.invoke("git add notes.md && " + command))
+
+    def test_amend_text_in_commit_arguments_and_heredocs_is_not_an_option(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        for command in (
+            "git commit -m x", 'git commit -m "explain --amend"', 'git commit -m "git commit --amend"',
+            'git commit -qm "--amend"', 'git commit -F "--amend"', 'git commit --mess "--amend"',
+            "git commit --fixup=amend:HEAD", "git commit --fixup amend:HEAD", "git commit -- --amend",
+            "git commit -F - <<'EOF'\nuse --amend only before a push\nEOF",
+            "git commit -F - <<'EOF'\ngit commit --amend\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command))
+
+    def test_amend_after_a_command_that_moves_head_is_unmeasured(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        sha = self.git("rev-parse", "HEAD")
+        amend = "git commit --amend --no-edit"
+        reason = "amend unmeasured (an earlier command in the line changes HEAD or what is pushed)"
+        for command in (
+            f"git checkout -q {sha} && {amend}", f"git commit -m x && {amend}",
+            f"bash -c 'git switch fixture' && {amend}", f"git merge fixture && bash -c '{amend}'",
+            f"bash -c 'git cherry-pick {sha} && {amend}'", f'echo "$(git revert {sha})" && {amend}',
+            f"git checkout -q {sha} && {amend} -F - <<'EOF'\nx\nEOF",
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"{reason}\n", result.stderr)
+        self.assert_allowed(self.invoke(f"git commit -m x && {amend} # confirm-overwrite=unmeasured"))
+
+    def test_amend_after_push_or_ref_update_is_unmeasured(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.git("branch", "alpha", "HEAD")
+        self.commit("local")
+        amend = "git commit --amend --no-edit"
+        push = "git push origin HEAD:main"
+        reason = "amend unmeasured (an earlier command in the line changes HEAD or what is pushed)"
+        for earlier in (push, "git update-ref HEAD HEAD~1", "git symbolic-ref HEAD refs/heads/alpha"):
+            with self.subTest(earlier=earlier):
+                result = self.invoke(f"{earlier} && {amend}")
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"- {amend}: {reason}\n", result.stderr)
+                self.assertIn("  # confirm-overwrite=unmeasured\n", result.stderr)
+        self.assert_allowed(self.invoke(f"{amend} && {push}"))
+
+    def test_amends_in_different_directories_track_head_movement_independently(self):
+        for name in ("alpha", "beta"):
+            repo = self.base / name
+            repo.mkdir()
+            self.init_repo(cwd=repo)
+            self.git("update-ref", f"refs/remotes/origin/{name}", "HEAD", cwd=repo)
+            self.commit("local", cwd=repo)
+
+        amend = "git commit --amend --no-edit"
+        via_cd = f"cd alpha && {amend}; cd ../beta && {amend}"
+        self.assert_allowed(self.invoke(via_cd))
+        self.assert_allowed(self.invoke("git -C alpha push origin HEAD:main; git -C beta commit --amend --no-edit"))
+
+        self.git("update-ref", "refs/remotes/origin/beta", "HEAD", cwd=self.base / "beta")
+        for command, invocation in (
+            (via_cd, amend),
+            ("git -C alpha commit -m x; git -C beta commit --amend --no-edit", "git -C beta commit --amend --no-edit"),
+            (f"pushd alpha; git commit -m x; popd; cd beta && {amend}", amend),
+            (f"bash -c 'cd alpha && git commit -m x'; cd beta && {amend}", amend),
+            (f'echo "$(git -C alpha commit -m x)"; cd beta && {amend}', amend),
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", 1)
+                self.assertIn(f"- {invocation}: amends a commit that is already on origin/beta; "
+                              "a pushed commit gets a follow-up commit instead\n", result.stderr)
+                self.assertNotIn("unmeasured", result.stderr)
+
+    def test_amend_after_head_movement_at_an_unknown_location_is_unmeasured(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        amend = "git commit --amend --no-edit"
+        for earlier in (
+            'git -C "$W/alpha" checkout -q main', "ssh fixture 'git commit -m x'",
+            "bash -c 'cd \"$W/alpha\" && git commit -m x'", 'echo "$(git -C $W/alpha commit -m x)"',
+        ):
+            with self.subTest(earlier=earlier):
+                result = self.invoke(f"{earlier}; {amend}")
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"- {amend}: amend unmeasured (an earlier command in the line changes HEAD or what is pushed)\n",
+                              result.stderr)
+
+    def test_amend_after_checkout_in_subdirectory_is_unmeasured(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit("local")
+        (self.base / "sub").mkdir()
+        amend = "git commit --amend --no-edit"
+        for earlier in ("cd sub && git checkout -q origin/main; cd ..", "git -C sub checkout -q origin/main"):
+            with self.subTest(earlier=earlier):
+                result = self.invoke(f"{earlier} && {amend}")
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"- {amend}: amend unmeasured (an earlier command in the line changes HEAD or what is pushed)\n",
+                              result.stderr)
+
+    def test_amend_in_linked_worktree_tracks_its_own_head(self):
+        self.init_repo()
+        linked = self.base / "alpha"
+        self.git("worktree", "add", "-qb", "alpha", str(linked))
+        self.assert_allowed(self.invoke("git commit -m x; git -C alpha commit --amend --no-edit"))
+
+        git_dir = Path(self.git("rev-parse", "--absolute-git-dir", cwd=linked)).as_posix()
+        self.assert_allowed(self.invoke(f'git commit -m x; git --git-dir="{git_dir}" --work-tree="{linked.as_posix()}" '
+                                        "commit --amend --no-edit"))
+
+    def test_amend_after_shared_ref_change_in_linked_worktree_is_unmeasured(self):
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit("local")
+        self.git("worktree", "add", "-qb", "alpha", str(self.base / "alpha"))
+        amend = "git commit --amend --no-edit"
+        for earlier in (
+            "push origin HEAD:main", "update-ref refs/heads/alpha HEAD", "symbolic-ref refs/heads/alpha refs/heads/main",
+        ):
+            with self.subTest(earlier=earlier):
+                result = self.invoke(f"git -C alpha {earlier}; {amend}")
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"- {amend}: amend unmeasured (an earlier command in the line changes HEAD or what is pushed)\n",
+                              result.stderr)
+
+    def test_amend_after_checkout_is_unmeasured_when_location_lookup_fails(self):
+        from destructive_guard import GitFailure, git_run
+
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        self.commit("local")
+        sub = self.base / "sub"
+        sub.mkdir()
+        amend = "git commit --amend --no-edit"
+        command = f"cd sub && git checkout -q origin/main; cd .. && {amend}"
+        for failed_dir in (sub, self.base):
+            def fail_lookup(cwd, arguments, git_options=()):
+                if Path(cwd) == failed_dir and arguments[:2] == ["rev-parse", "--show-toplevel"]:
+                    if failed_dir == sub:
+                        raise GitFailure()
+                    return subprocess.CompletedProcess(arguments, 0, stdout="", stderr="")
+                return git_run(cwd, arguments, git_options)
+
+            with self.subTest(failed_dir=failed_dir), mock.patch("destructive_guard.git_run", side_effect=fail_lookup):
+                code, stderr = self.in_process(command)
+                self.assertEqual(code, 2, stderr)
+                self.assertIn(f"- {amend}: amend unmeasured (an earlier command in the line changes HEAD or what is pushed)\n",
+                              stderr)
+                self.assertIn("  # confirm-overwrite=unmeasured\n", stderr)
+
+    def test_amend_with_unknown_location_or_git_failure_is_unmeasured(self):
+        amend = "git commit --amend"
+        for command, reason in (
+            (f"ssh fixture '{amend}'", "target is remote"), (f"cd '$path' && {amend}", "working directory is unmeasured"),
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"{amend}: overwrite unmeasured ({reason})\n", result.stderr)
+        with mock.patch("subprocess.run", side_effect=OSError("unavailable")):
+            code, stderr = self.in_process(amend)
+        self.assertEqual(code, 2, stderr)
+        self.assertIn(f"- {amend}: overwrite unmeasured\n", stderr)
+        self.assertIn("# confirm-overwrite=unmeasured\n", stderr)
+
+    def test_amend_with_unreadable_head_is_unmeasured(self):
+        self.init_repo()
+        command = "git commit --amend"
+        ref = self.base / ".git" / "refs" / "heads" / "main"
+        for value in ("1" * len(self.git("rev-parse", "HEAD")), "invalid"):
+            with self.subTest(value=value):
+                ref.write_text(value + "\n", encoding="utf-8")
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", "unmeasured")
+                self.assertIn(f"- {command}: overwrite unmeasured\n", result.stderr)
+
+    def test_amend_and_force_push_sum_the_overwrite_count(self):
+        self.force_push_fixture()
+        amend = "git commit --amend"
+        push = "git push --force origin main"
+        header = f"{amend} -F - <<'EOF'"
+        for command, invocation in ((f"{amend} && {push}", amend), (f"{header}\nit's ready\nEOF\n{push}", header)):
+            with self.subTest(command=command):
+                result = self.invoke(command)
+                self.assert_count(result, "overwrite", 2)
+                self.assertIn(f"- {invocation}: amends a commit that is already on origin/main; "
+                              "a pushed commit gets a follow-up commit instead\n", result.stderr)
+                self.assertIn(f"- {push}: overwrites 1 commits on origin/main\n", result.stderr)
+                self.assert_allowed(self.invoke(command + " # confirm-overwrite=2"))
+
+    def test_amend_measurement_resolves_worktree_once_and_ignores_non_movers(self):
+        from destructive_guard import git_run
+
+        self.init_repo()
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        command = "git status; git diff; git log; git fetch; git stash; git commit --amend"
+        with mock.patch("destructive_guard.git_run", wraps=git_run) as calls:
+            code, stderr = self.in_process(command)
+            self.assertEqual(code, 2, stderr)
+            self.assertIn("- git commit --amend: amends a commit that is already on origin/main; "
+                          "a pushed commit gets a follow-up commit instead\n", stderr)
+            self.assertIn("# confirm-overwrite=1\n", stderr)
+            self.assertEqual(calls.call_count, 3)
+            self.assertEqual(calls.call_args_list[0].args[1], ["rev-parse", "--show-toplevel", "--git-common-dir"])
+            calls.reset_mock()
+            self.assertEqual(self.in_process('git commit -m "--amend"'), (0, ""))
+            calls.assert_not_called()
+
+    def test_amend_worktree_cache_is_shared_by_nested_commands(self):
+        from destructive_guard import git_run
+
+        self.init_repo()
+        commit = "git commit -m x"
+        amend = "git commit --amend"
+        with mock.patch("destructive_guard.git_run", wraps=git_run) as calls:
+            code, stderr = self.in_process(f"{commit} && bash -c 'git update-ref HEAD HEAD && {amend}' && {amend}")
+            self.assertEqual(code, 2, stderr)
+            self.assertIn("# confirm-overwrite=unmeasured\n", stderr)
+            self.assertEqual(calls.call_count, 1)
+            self.assertEqual(calls.call_args.args[1], ["rev-parse", "--show-toplevel", "--git-common-dir"])
+            calls.reset_mock()
+            for command in (f"{commit} && git push origin HEAD:main", f'{commit} && git commit -m "--amend"'):
+                with self.subTest(command=command):
+                    self.assertEqual(self.in_process(command), (0, ""))
+            calls.assert_not_called()
+
+    def test_plain_commit_is_not_an_amend_candidate(self):
+        from destructive_guard import CANDIDATE
+
+        for command in ("git commit -m x", "git commit -F notes.md", "git commit -F - <<'EOF'\nx\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(CANDIDATE.search(command))
+                with mock.patch("destructive_guard.inspect_command", side_effect=AssertionError()):
+                    self.assertEqual(self.in_process(command), (0, ""))
 
     def test_force_push_without_tracking_ref_requires_new(self):
         self.init_repo()
