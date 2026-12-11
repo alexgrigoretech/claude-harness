@@ -1265,6 +1265,78 @@ class DestructiveGuardTests(HookCase):
                 self.assert_allowed(self.invoke(command, "PowerShell"))
         self.assert_count(self.invoke("@'\nx\n '@\ngit reset --hard", "PowerShell"), "discard", 1)
 
+    def test_powershell_delete_after_or_around_block_comment(self):
+        directory = self.files("alpha", count=2)
+        delete = "Remove-Item -Recurse -Force alpha"
+        for command in (
+            f"<# it's a note #>\n{delete}",
+            f"<# it's #>; {delete}",
+            f'<# say "hi #>\n{delete}',
+            f"<#\none ' quote\n#>\n{delete}",
+            f"<#\r\none ' quote\r\n#>\r\n{delete}",
+            f"Write-Output x <# it's #>; {delete}",
+            f"<# note #> {delete}",
+            "Remove-Item <# it's #> -Recurse -Force alpha",
+            "Remove-Item -Recurse <#\nnote\n#> -Force alpha",
+            f"Write-Output x;<# it's #> {delete}",
+            f"<# $(it's #>\n{delete}",
+            f"<# a <# b #> {delete}",
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command, "PowerShell")
+                self.assert_count(result, "delete", 2)
+                self.assertIn(f"2 files under {directory.as_posix()}", result.stderr)
+
+    def test_powershell_delete_text_in_block_comment(self):
+        self.files("alpha", count=2)
+        delete = "Remove-Item -Recurse -Force alpha"
+        for command in (
+            f"<# {delete} #>\nWrite-Output ok",
+            f"<#\n{delete}\n#>\nWrite-Output ok",
+            f"<# $({delete}) #>\nWrite-Output ok",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command, "PowerShell"))
+
+    def test_powershell_block_comment_confirmation_verdicts(self):
+        self.files("alpha", count=2)
+        delete = "Remove-Item -Recurse -Force alpha"
+        self.assert_allowed(self.invoke(f"{delete} <# note #> # confirm-delete=2", "PowerShell"))
+        self.assert_count(self.invoke(f"{delete} <# confirm-delete=2 #>", "PowerShell"), "delete", 2)
+
+    def test_powershell_block_comment_fallback_verdicts(self):
+        directory = self.files("alpha", count=2)
+        delete = "Remove-Item -Recurse -Force alpha"
+        for command in (
+            f"Write-Output a<# it's #>; {delete}",
+            f"Write-Output a=<# it's #>; {delete}",
+            f"Write-Output a`;<# it's #>; {delete}",
+            f"Write-Output 'a'<# it's #>; {delete}",
+            f"<# it's\n{delete}",
+        ):
+            with self.subTest(command=command):
+                self.assert_allowed(self.invoke(command, "PowerShell"))
+        for command in (
+            f'Write-Output "<# x"; {delete} #>',
+            f"Write-Output '<# x'; {delete} #>",
+            f"$m = @'\n<# it's\n'@; {delete} #>",
+            f"# see <# note\n{delete}\n#>",
+        ):
+            with self.subTest(command=command):
+                result = self.invoke(command, "PowerShell")
+                self.assert_count(result, "delete", 2)
+                self.assertIn(f"2 files under {directory.as_posix()}", result.stderr)
+        for command in (
+            f"<#> {delete}",
+            f'Write-Output "$(Write-Output "a" "<# b" ; {delete} ; "#>")"',
+        ):
+            with self.subTest(command=command):
+                self.assert_count(self.invoke(command, "PowerShell"), "delete", "unmeasured")
+
+    def test_bash_block_comment_like_delete_verdict(self):
+        self.files("alpha", count=2)
+        self.assert_allowed(self.invoke("echo hi <# it's #>; rm -rf alpha"))
+
     def test_wrappers_and_assignments_keep_destructive_counts(self):
         self.files()
         self.init_repo()
@@ -2076,6 +2148,14 @@ class DestructiveGuardTests(HookCase):
         self.assert_count(result, "overwrite", 1)
         self.assertIn("overwrites 1 commits on origin/main", result.stderr)
 
+    def test_powershell_force_push_after_or_around_block_comment(self):
+        self.force_push_fixture()
+        for command in ("<# it's #>\ngit push --force origin main", "git push <# note #> --force origin main"):
+            with self.subTest(command=command):
+                result = self.invoke(command, "PowerShell")
+                self.assert_count(result, "overwrite", 1)
+                self.assertIn("overwrites 1 commits on origin/main", result.stderr)
+
     def test_force_push_requires_overwrite_count(self):
         self.force_push_fixture()
         for command in (
@@ -2880,6 +2960,24 @@ class ShellReadTests(unittest.TestCase):
         text = "$m = @'\nit's fine\n'@; Remove-Item -Recurse -Force alpha"
         self.assertEqual(list(segments(text, "Bash")), ["$m = @'\nit's fine", "'@; Remove-Item -Recurse -Force alpha"])
 
+    def test_powershell_segments_replace_block_comment_with_spaces(self):
+        from shell_read import segments
+
+        comment = "<# it's\nx #>"
+        text = f"Write-Output a {comment} b; Write-Output c"
+        first = f"Write-Output a {' ' * len(comment)} b"
+        second = "Write-Output c"
+        comments = []
+        self.assertEqual(list(segments(text, "PowerShell", comments)), [first, second])
+        self.assertEqual(comments, [])
+        self.assertEqual(list(segments(text, "PowerShell", with_offsets=True)), [(0, first), (text.index(second), second)])
+
+    def test_bash_block_comment_like_text(self):
+        from shell_read import segments
+
+        text = "echo hi <# it's #>; rm -rf alpha"
+        self.assertEqual(list(segments(text, "Bash")), [text])
+
     def test_unquoted_occurrences(self):
         from shell_read import command_occurrences, without_heredocs
 
@@ -3035,6 +3133,12 @@ class GhAccountGuardTests(HookCase):
     def test_powershell_here_string_body_verdicts(self):
         self.assert_refused(self.invoke('$m = @"\n$(gh pr list)\n"@', "PowerShell"), "pr list")
         self.assert_refused(self.invoke("pwsh -Command @'\ngh pr list\n'@", "PowerShell"), "pr list @")
+
+    def test_powershell_gh_after_block_comment(self):
+        self.assert_refused(self.invoke("<# it's #>\ngh pr list", "PowerShell"), "pr list")
+
+    def test_powershell_gh_text_in_block_comment(self):
+        self.assert_silent(self.invoke("<# gh pr list #>\nWrite-Output ok", "PowerShell"))
 
     def test_refused_calls(self):
         flag = "-" * 2

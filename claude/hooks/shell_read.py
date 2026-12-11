@@ -62,6 +62,17 @@ def here_string_close(command, index, tool_name):
     return closing + 1
 
 
+def block_comment_end(command, index, tool_name):
+    if command[index:index + 2] != "<#" or tool_name != "PowerShell":
+        return None
+    if index and not (command[index - 1].isspace() or command[index - 1] in ";|({,"):
+        return None
+    if index >= 2 and command[index - 2] == "`":
+        return None
+    closing = command.find("#>", index + 2)
+    return closing + 2 if closing >= 0 else None
+
+
 def shell_characters(command, tool_name, *, start=0, comments=True):
     escape = "\\" if tool_name == "Bash" else "`"
     quote = None
@@ -79,6 +90,11 @@ def shell_characters(command, tool_name, *, start=0, comments=True):
         elif char == "@" and (closing := here_string_close(command, index, tool_name)) is not None:
             yield index, char, None
             index = closing + 1
+            continue
+        elif char == "<" and (end := block_comment_end(command, index, tool_name)) is not None:
+            for position in range(index, end):
+                yield position, " ", None
+            index = end
             continue
         elif comments and char == "#" and (index == 0 or command[index - 1].isspace()):
             newline = command.find("\n", index)
@@ -102,7 +118,15 @@ def segments(command, tool_name="Bash", comments=None, *, with_offsets=False):
     condition_depth = 0
     powershell = tool_name == "PowerShell"
     variable = False
-    for index, char, comment_end in shell_characters(command, tool_name):
+    characters = shell_characters(command, tool_name)
+    if powershell and "<#" in command:
+        characters = list(characters)
+        masked = list(command)
+        for index, char, _ in characters:
+            if char == " ":
+                masked[index] = char
+        command = "".join(masked)
+    for index, char, comment_end in characters:
         if index < start:
             continue
         if comment_end is not None:
@@ -549,6 +573,12 @@ def substitutions(command, tool_name, *, heredoc=False):
         if start < cursor:
             continue
         mark = match[0]
+        if (
+            mark == "#" and quote is None and start >= here_close and start and command[start - 1] == "<"
+            and (end := block_comment_end(command, start - 1, tool_name)) is not None
+        ):
+            cursor = end
+            continue
         if start < here_close and not stack and mark in {"'", '"'}:
             continue
         if quote is None and not stack and mark in {"'", '"'} and start and command[start - 1] == "@":
