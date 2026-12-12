@@ -1269,7 +1269,7 @@ def install_proxy(installer, machine, statusline_installed, key, conflicts=()):
             if previous_effort:
                 effort_line = (previous_effort[1] + previous_effort[2]).decode("utf-8")
         config = PROXY_CODEX_CONFIG.format(
-            model=json.dumps(machine.get("codex_model", "gpt-6.2-sol")), base_url=json.dumps(base + "/v1"),
+            model=json.dumps(machine.get("codex_model", "gpt-6.3-astra")), base_url=json.dumps(base + "/v1"),
             catalog_url=json.dumps(base + "/v1/models"), token=json.dumps(key), effort_line=effort_line,
         )
         match = re.search(r"^\[projects\.", existing, re.MULTILINE)

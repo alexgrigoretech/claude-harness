@@ -15,6 +15,6 @@ git worktree remove --force /Users/<user>/dev/<repo>-verify 2>/dev/null
 git worktree add -q --detach /Users/<user>/dev/<repo>-verify origin/main
 cd /Users/<user>/dev/<repo>-verify
 echo "start $(date -u +%H:%M:%SZ) at $(git log --oneline -1)" >> "$B/codex.log"
-codex exec -C "$PWD" --sandbox workspace-write -m gpt-6.2-astra -c model_reasoning_effort="high" --output-last-message "$B/codex-out.md" - < "$B/brief.md" >> "$B/codex.log" 2>&1
+codex exec -C "$PWD" --sandbox workspace-write -m gpt-6.3-astra -c model_reasoning_effort="high" --output-last-message "$B/codex-out.md" - < "$B/brief.md" >> "$B/codex.log" 2>&1
 echo "exit=$?" >> "$B/codex.log"
 launchctl remove codex.<topic>

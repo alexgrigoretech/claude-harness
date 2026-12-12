@@ -84,7 +84,7 @@ def parser():
             "A no-tools preamble is added by default."
         )
     )
-    argument_parser.add_argument("--model", default="gemini-4-carbon-medium")
+    argument_parser.add_argument("--model", default="gemini-4-neon-medium")
     argument_parser.add_argument("--timeout", type=float, default=300)
     argument_parser.add_argument("--raw", action="store_true")
     argument_parser.add_argument("--agy", help="path to the agy executable")

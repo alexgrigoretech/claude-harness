@@ -36,7 +36,7 @@ DEFAULT_REVIEWERS = [
                 sys.executable,
                 str(Path(__file__).with_name("agy_llm.py")),
                 "--model",
-                "gemini-4-carbon-low",
+                "gemini-4-neon-low",
             ]
         ),
         "stdin": True,
@@ -461,7 +461,7 @@ def configured_machine_value(key, default, home=None):
 
 
 def configured_codex_model(home=None):
-    return configured_machine_value("codex_model", "gpt-6.2-sol", home)
+    return configured_machine_value("codex_model", "gpt-6.3-astra", home)
 
 
 def configured_muse_model(home=None):

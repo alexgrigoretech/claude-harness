@@ -2,9 +2,9 @@
 # install.py rewrites the model and model_reasoning_effort lines from the machine json on every install.
 # Every other line (trust entries, approvals, and the Windows block) is per machine and left alone.
 # Exec and resume commands pass the model flag as well, so this file decides only for a bare codex call.
-# The default is gpt-6.2-sol with gpt-6.2-astra reserved for escalation after two failed resumes.
+# The default is gpt-6.3-astra (Codex CLI 0.177.1 or newer); there is no escalation model.
 
-model = "gpt-6.2-sol"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 approvals_reviewer = "auto_review"
 

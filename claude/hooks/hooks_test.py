@@ -13610,7 +13610,7 @@ class ProxyInstallerTests(unittest.TestCase):
         self.assertEqual(self.run_proxy_install()[0], 0)
         self.assertTrue((self.home / ".claude/local/bin/claude").is_file())
         self.assertEqual(native.read_bytes(), b"native binary placeholder")
-        self.assertIn('model = "gpt-6.2-sol"', (self.home / ".codex-proxy/config.toml").read_text())
+        self.assertIn('model = "gpt-6.3-astra"', (self.home / ".codex-proxy/config.toml").read_text())
 
     def test_preserve_settings_and_replace_environment(self):
         path = self.home / ".claude-proxy/settings.json"
