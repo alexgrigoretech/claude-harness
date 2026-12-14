@@ -4113,6 +4113,260 @@ class HeredocWriteGuardTests(InstalledCommandGuardCase):
                 self.assertEqual(json.loads(result.stdout), modules)
 
 
+class DefaultBranchCommitGuardTests(InstalledCommandGuardCase):
+    git = DestructiveGuardTests.git
+    init_repo = DestructiveGuardTests.init_repo
+    commit = DestructiveGuardTests.commit
+    long = "-" * 2
+
+    def setUp(self):
+        super().setUp()
+        self.enterContext(update_git_environment(self.home))
+        self.enterContext(mock.patch.dict(os.environ, {"GIT_CEILING_DIRECTORIES": str(self.home.parent)}))
+        self.base = self.home / "source"
+        self.base.mkdir()
+        self.init_repo()
+        self.origin = self.home / "origin.git"
+        self.git("clone", self.long + "bare", "-q", ".", str(self.origin))
+        self.clone = self.home / "working clone"
+        self.git("clone", "-q", str(self.origin), str(self.clone))
+        self.git("remote", "set-head", "origin", "-a", cwd=self.clone)
+        self.refused = self.home / ".claude" / "commit-on-default-refused.jsonl"
+        self.overrides = self.home / ".claude" / "commit-on-default-log.jsonl"
+
+    def invoke(self, command, tool="Bash", cwd=None):
+        return self.run_hook("command_guard.py", {
+            "tool_name": tool, "tool_input": {"command": command}, "cwd": str(cwd or self.clone),
+            "session_id": "fixture",
+        })
+
+    def assert_refused(self, result):
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertTrue(result.stderr.startswith("default-branch-commit-guard:"), result.stderr)
+        self.assertIn(f"- {self.clone.as_posix()}: on main, the default branch of origin\n", result.stderr)
+        self.assertIn("git switch -c <type>/<short-name>", result.stderr)
+        self.assertIn("git config harness.commitOnDefault allow", result.stderr)
+        self.assertIn("# commit-on-default-ok: <reason>", result.stderr)
+
+    def test_refusal_and_log_in_both_shells(self):
+        for tool in ("Bash", "PowerShell"):
+            self.assert_refused(self.invoke("git commit -m example", tool))
+        rows = [json.loads(line) for line in self.refused.read_text(encoding="utf-8").splitlines()]
+        self.assertEqual([row["tool"] for row in rows], ["Bash", "PowerShell"])
+        for row in rows:
+            self.assertEqual(datetime.datetime.fromisoformat(row["timestamp"]).utcoffset(), datetime.timedelta(0))
+            self.assertEqual((row["cwd"], row["session"]), (str(self.clone), "fixture"))
+            self.assertEqual(row["calls"], ["commit -m example"])
+        self.assertFalse(self.overrides.exists())
+
+    def test_feature_branch_and_detached_head(self):
+        self.git("switch", "-qc", "feature", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+        self.git("checkout", "-q", self.long + "detach", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+
+    def test_switch_from_detached_head(self):
+        self.git("checkout", "-q", self.long + "detach", cwd=self.clone)
+        self.assert_refused(self.invoke("git switch main && git commit -m x"))
+        self.assert_silent(self.invoke("git switch -c feat/n && git commit -m x"))
+
+    def test_remote_default_and_process_directory(self):
+        self.git("update-ref", "refs/remotes/origin/trunk", "HEAD", cwd=self.clone)
+        self.git("remote", "set-head", "origin", "trunk", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+        self.git("switch", "-qc", "trunk", cwd=self.clone)
+        with contextlib.chdir(self.clone):
+            result = self.run_hook("command_guard.py", {"tool_name": "Bash", "tool_input": {"command": "git commit"}})
+        self.assertEqual((result.returncode, result.stdout), (2, ""), result.stderr)
+        self.assertIn(f"- {self.clone.as_posix()}: on trunk, the default branch of origin\n", result.stderr)
+
+    def test_missing_git_and_timeout(self):
+        from default_branch_commit_guard import check
+
+        for error in (FileNotFoundError(), subprocess.TimeoutExpired("git", 1.5)):
+            with self.subTest(error=error), mock.patch("subprocess.run", side_effect=error):
+                self.assertIsNone(check("git commit", "Bash", {"cwd": str(self.clone)}, self.home))
+        self.assertFalse(self.refused.exists())
+
+    def test_missing_origin_head_and_outside_worktree(self):
+        self.git("symbolic-ref", "-d", "refs/remotes/origin/HEAD", cwd=self.clone)
+        for cwd in (self.clone, self.base, self.home, self.origin, self.home / "gone"):
+            with self.subTest(cwd=cwd):
+                self.assert_silent(self.invoke("git commit", cwd=cwd))
+
+    def test_config_opt_out(self):
+        self.git("config", "harness.commitOnDefault", "  AlLoW  ", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+        self.assert_refused(self.invoke("git -c harness.commitOnDefault=deny commit"))
+        self.assertFalse(self.overrides.exists())
+
+    def test_preview_flags_and_amend(self):
+        for option in ("-h", self.long + "dry-run", self.long + "help"):
+            with self.subTest(option=option):
+                self.assert_silent(self.invoke(f"git commit {option}"))
+                self.assert_refused(self.invoke(f"git commit -m '{option}'"))
+        self.assert_refused(self.invoke(f"git commit {self.long}amend"))
+        self.assert_refused(self.invoke(f"git commit {self.long}message {self.long}dry-run"))
+        self.assert_refused(self.invoke(f"git commit {self.long} {self.long}help"))
+
+    def test_directory_options_and_changes(self):
+        path = self.clone.as_posix()
+        for command, tool in (
+            (f'git -C "{path}" -c user.name=Test commit', "Bash"),
+            (f'cd "{path}" && git commit', "Bash"),
+            (f'pushd "{path}" && git commit', "Bash"),
+            (f'Push-Location -LiteralPath "{path}"; git commit', "PowerShell"),
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command, tool, self.home))
+        self.assert_refused(self.invoke("pushd .. && popd && git commit"))
+        self.assert_refused(self.invoke("(cd .. && git status); git commit"))
+        self.assert_silent(self.invoke('cd "$destination" && git commit'))
+        self.assert_silent(self.invoke("pushd missing; git commit"))
+
+    def test_non_switching_commands_keep_default_branch(self):
+        for command in (
+            "git fetch && git commit -m x", f"git pull {self.long}ff-only && git commit -m x",
+            "git remote -v; git commit -m x", "git worktree list; git commit -m x",
+            f"git checkout {self.long} a.txt; git commit -m x",
+            f"git checkout HEAD {self.long} a.txt; git commit -m x",
+            "git rebase origin/main && git commit -m x", f"git switch {self.long}help; git commit",
+            "git pull && git commit", "git fetch && git commit", "git clone source && git commit",
+            "git worktree add ../other && git commit", "git remote set-head origin -a && git commit",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command))
+        self.assert_refused(self.invoke("git pull; git add a.txt; git commit -m x", "PowerShell"))
+        self.assert_refused(self.invoke("git branch x; git commit; git switch x"))
+
+    def test_switch_to_default_from_feature(self):
+        self.git("switch", "-qc", "feat/x", cwd=self.clone)
+        self.assert_silent(self.invoke("git fetch && git commit -m x"))
+        for tool in ("Bash", "PowerShell"):
+            for action in ("switch main", "checkout main"):
+                with self.subTest(tool=tool, action=action):
+                    self.assert_refused(self.invoke(f"git {action} && git commit -m x", tool))
+
+    def test_switch_away_from_default(self):
+        self.git("branch", "other", cwd=self.clone)
+        self.assert_silent(self.invoke("git checkout -b feat/y; git commit -m x", "PowerShell"))
+        for action in (
+            "switch -c feat/y", "switch other", "checkout other", "checkout -B feat/q",
+            f"switch {self.long}create feat/q", "switch -C feat/q", "checkout -bfeat/q",
+            f"switch {self.long}force-create feat/q", f"checkout {self.long}orphan feat/q",
+            f"switch {self.long}orphan feat/q",
+        ):
+            with self.subTest(action=action):
+                self.assert_silent(self.invoke(f"git {action} && git commit -m x"))
+
+    def test_create_default_branch_with_attached_or_separate_name(self):
+        self.git("branch", "-m", "feat/x", cwd=self.clone)
+        for action in (
+            "switch -cmain", "switch -C main", "switch -qcmain HEAD", f"switch {self.long}create=main",
+            f"switch {self.long}force-create=main", f"switch {self.long}orphan=main",
+            "checkout -b main", "checkout -Bmain HEAD", f"checkout {self.long}orphan=main",
+        ):
+            with self.subTest(action=action):
+                self.assert_refused(self.invoke(f"git {action} && git commit -m x"))
+
+    def test_checkout_path_keeps_branch_but_commit_detaches(self):
+        self.assert_refused(self.invoke("git checkout tracked.txt && git commit -m x"))
+        self.assert_silent(self.invoke("git switch -c feat/n; git checkout tracked.txt; git commit"))
+        self.assert_silent(self.invoke("git checkout origin/main && git commit -m x"))
+        self.git("tag", "tracked.txt", cwd=self.clone)
+        self.assert_silent(self.invoke("git checkout tracked.txt && git commit -m x"))
+
+    def test_create_existing_branch_keeps_effective_branch_unless_forced(self):
+        self.git("branch", "other", cwd=self.clone)
+        for action in ("switch -c other", "checkout -b other", "switch -qcother", "checkout -bother",
+                       f"switch {self.long}create other", f"switch {self.long}create=other"):
+            with self.subTest(action=action):
+                self.assert_refused(self.invoke(f"git {action}; git commit -m x", "PowerShell"))
+        for action in ("switch -C other", "checkout -B other", f"switch {self.long}force-create other"):
+            with self.subTest(action=action):
+                self.assert_silent(self.invoke(f"git {action} && git commit -m x"))
+        self.assert_silent(self.invoke("git switch other; git switch -c main; git commit", "PowerShell"))
+
+    def test_unknown_branch_after_rename_detach_or_ambiguous_checkout(self):
+        for action in (
+            "branch -m x", "branch -M x", f"branch {self.long}move x", "switch -", "checkout -",
+            f"switch {self.long}detach", "switch -d main", f"checkout {self.long}detach main",
+            "checkout -d main", "checkout missing.txt", "checkout HEAD", "switch other main",
+            "checkout main tracked.txt", f"switch {self.long} main",
+        ):
+            with self.subTest(action=action):
+                self.assert_silent(self.invoke(f"git {action} && git commit -m x"))
+
+    def test_last_switch_in_same_worktree_controls_each_commit(self):
+        self.assert_refused(self.invoke("git switch -c feat/z && git switch main && git commit -m x"))
+        self.assert_refused(self.invoke("git switch -; git checkout main; git commit"))
+        self.assert_refused(self.invoke("git -C ../source switch x; git commit"))
+        (self.clone / "sub").mkdir()
+        self.assert_silent(self.invoke("git -C sub switch x; git commit"))
+        self.assert_silent(self.invoke("git switch -c feat/y; git -C ../source switch main; git commit"))
+        self.assert_refused(self.invoke("git switch -c feat/y; git -C sub switch main; git commit"))
+        self.assert_silent(self.invoke("git switch -c feat/y; git fetch; git commit"))
+        self.assert_refused(self.invoke("git commit -m first; git switch -c feat/y; git commit -m second"))
+        last = json.loads(self.refused.read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual(last["calls"], ["commit -m first"])
+
+    def test_tag_named_like_default_branch(self):
+        self.git("tag", "main", cwd=self.clone)
+        self.assert_refused(self.invoke("git commit -m x"))
+
+    def test_unexpected_symbolic_ref_prefixes(self):
+        self.git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/heads/main", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+        self.git("remote", "set-head", "origin", "-a", cwd=self.clone)
+        self.git("symbolic-ref", "HEAD", "refs/remotes/origin/main", cwd=self.clone)
+        self.assert_silent(self.invoke("git commit"))
+
+    def test_mentions_other_subcommands_and_nested_shells(self):
+        for command in (
+            'echo "git commit"', "echo git commit", "git status # git commit", "cat <<'EOF'\ngit commit\nEOF",
+            f"git log {self.long}grep commit", "git show commit", "git commit-tree", "git commit-graph",
+            "git push origin main # commit", "ssh host 'git commit'", "wsl git commit", "bash -c 'git commit'",
+            'echo "$(git commit)"',
+        ):
+            with self.subTest(command=command):
+                self.assert_silent(self.invoke(command))
+        self.assertFalse(self.refused.exists())
+
+    def test_marker_in_data_is_not_an_override(self):
+        for command in (
+            'git commit -m "git commit # commit-on-default-ok: message"',
+            "echo '# commit-on-default-ok: quoted'; git commit",
+            "git commit -F - <<'EOF'\n# commit-on-default-ok: body\nEOF",
+        ):
+            with self.subTest(command=command):
+                self.assert_refused(self.invoke(command))
+        self.assertFalse(self.overrides.exists())
+        first = json.loads(self.refused.read_text(encoding="utf-8").splitlines()[0])
+        self.assertEqual(first["calls"], ['commit -m "git commit # commit-on-default-ok: message"'])
+
+    def test_override_comment_logs_calls(self):
+        self.assert_silent(self.invoke("git commit; git commit -m y # commit-on-default-ok: fixture"))
+        row = read_json_test(self.overrides)
+        self.assertEqual((row["cwd"], row["reason"]), (str(self.clone), "fixture"))
+        self.assertEqual(row["calls"], ["commit", "commit -m y"])
+        self.assertFalse(self.refused.exists())
+
+    def test_unwritable_logs_preserve_verdict(self):
+        self.refused.mkdir()
+        self.overrides.mkdir()
+        self.assert_refused(self.invoke("git commit"))
+        self.assert_silent(self.invoke("git commit # commit-on-default-ok: fixture"))
+
+    def test_one_line_per_repository(self):
+        other = self.home / "other"
+        self.git("clone", "-q", str(self.origin), str(other))
+        result = self.invoke("git commit; git -C . commit; git -C ../other commit")
+        self.assert_refused(result)
+        self.assertEqual(result.stderr.count("\n- "), 2)
+        self.assertIn(f"- {other.as_posix()}: on main, the default branch of origin\n", result.stderr)
+        self.assertEqual(read_json_test(self.refused)["calls"], ["commit", "-C . commit", "-C ../other commit"])
+
+
 class SecretGuardTests(HookCase):
     def invoke(self, tool_name, tool_input):
         return self.run_hook(
@@ -12480,7 +12734,7 @@ class InstallerTests(unittest.TestCase):
         for output in (self.base / "manifest-publish.zip", self.base / "manifest-publish-directory"):
             result = self.run_bundle(copied, output)
             self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-            self.assertIn("(101 files)", result.stdout)
+            self.assertIn("(102 files)", result.stdout)
             if output.suffix == ".zip":
                 with zipfile.ZipFile(output) as archive:
                     self.assertNotIn("MANIFEST.txt", archive.namelist())

@@ -729,7 +729,7 @@ class RemoteSkillsTest(unittest.TestCase):
         self.repo = Path(__file__).resolve().parents[1]
         self.machine = {"remote": {"test-one": {"ssh": "test-alias"}, "test-two": {}}}
 
-    def test_generate_skills_and_preserve_removed_names(self):
+    def test_generate_skills_and_retire_removed_names(self):
         installer = install.Installer(self.home, self.repo, False)
         with contextlib.redirect_stdout(io.StringIO()):
             install.install_remote_skills(installer, self.machine, self.repo)
@@ -743,7 +743,8 @@ class RemoteSkillsTest(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as output:
             install.install_remote_skills(installer, {"remote": {"test-one": {}}}, self.repo)
         self.assertIn("unchanged", output.getvalue())
-        self.assertTrue((self.home / ".claude/skills/test-two/SKILL.md").is_file())
+        self.assertTrue((self.home / ".claude/skills/test-one/SKILL.md").is_file())
+        self.assertFalse((self.home / ".claude/skills/test-two").exists())
 
     def test_generation_dry_run(self):
         installer = install.Installer(self.home, self.repo, True)

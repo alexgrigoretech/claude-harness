@@ -616,8 +616,11 @@ class EndToEndTests(unittest.TestCase):
                     shutil.copytree(source, repo / directory, ignore=ignore)
             for filename in ("install.py", "install-manifest.json", "bundle-terms.txt"):
                 shutil.copy2(check.REPO / filename, repo / filename)
-            machine = sorted(path.stem for path in (repo / "machines").glob("*.json")
-                             if not path.name.endswith(".local.json"))[0]
+            machines = sorted(path.stem for path in (repo / "machines").glob("*.json")
+                              if not path.name.endswith(".local.json") and not check.read_json(path).get("publish"))
+            if not machines:
+                self.skipTest("bundle upgrade requires a profile that does not publish")
+            machine = machines[0]
             outside = base / "original/settings.json"
             write(outside, '{"original": true}\n')
             for path in (repo / "machines").glob("*.json"):

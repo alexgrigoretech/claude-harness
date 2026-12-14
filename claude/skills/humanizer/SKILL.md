@@ -423,7 +423,7 @@ utilize becomes use; leverage becomes use; facilitate becomes help; numerous bec
 
 - **Em dashes and double dashes are banned everywhere, always.** Not in the final rewrite, not when the writer's sample uses them, not in commit messages, code comments, Jira text or emails. This strengthens section 8, where upstream allows a dash when the sample has one. Rewrite with commas, periods, colons before a list, or parentheses.
 - **Parentheses are allowed.** The original pstack unslop rule also banned parentheses as a dash substitute. The global rule explicitly permits commas, periods, or parentheses, so a parenthetical aside is never a tell on its own.
-- **Romanian text is written in ASCII, without diacritics,** in every deliverable.
+- **Romanian text is written in ASCII, without diacritics,** in drafts, chat, commits, notes, internal docs, posts, articles and emails. Only published product copy (site pages, UI strings, marketing text a customer reads) keeps proper Romanian diacritics.
 - **The humanizer pass is the mandatory final gate** on any prose deliverable per the global CLAUDE.md. The Quick pass below is the in-flight cleanup, not a replacement for the full process above.
 
 ## Quick pass

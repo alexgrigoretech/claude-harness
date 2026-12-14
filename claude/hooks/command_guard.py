@@ -20,6 +20,7 @@ POLICIES = tuple((module, re.compile(pattern, re.I)) for module, pattern in (
         r"""\b(?:python(?:3(?:\.\d+)?)?|py)(?:\.exe)?\b[^\r\n]*?[ \t]+-c[ \t]*"""
         r"""(?:"(?:[\\`][^\r\n]|[^"\\`\r\n])*[\\`]?|'[^'\r\n]*)\r?\n""",
     ),
+    ("default_branch_commit_guard", r"\bgit\b[\s\S]*\bcommit\b"),
 ))
 CANDIDATE = re.compile("|".join(pattern.pattern for _, pattern in POLICIES), re.I)
 
