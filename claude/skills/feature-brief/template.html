@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Feature brief</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&family=IBM+Plex+Sans:wght@400;600;700&family=Source+Serif+4:opsz,wght@8..60,400;8..60,600&display=swap">
+<style>
+  @page { size: A4; margin: 13mm 14mm 12mm 14mm; }
+  :root {
+    --ink: #1c1a17; --muted: #5d5853; --faint: #6f6962; --rule: #ddd7cd; --paper: #ffffff; --panel: #f7f5f0; --figure: #fbfaf7;
+    --accent: #0f5c4f; --accent-soft: #e4efec;
+    --warn: #9a4a0e; --warn-soft: #f8ecdf; --bad: #9b2c2c; --bad-soft: #f6e3e3;
+    --kind-tests: #4f8a73; --kind-docs: #c49a5a; --kind-config: #8a847c;
+    --sans: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    --serif: "Source Serif 4", "Charter", Georgia, serif;
+    --mono: "IBM Plex Mono", "Cascadia Mono", "Consolas", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--paper); color: var(--ink); }
+  body { font: 10pt/1.45 var(--serif); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  p { margin: 0; }
+  code, .mono { font-family: var(--mono); font-size: 0.92em; }
+
+  /* Exactly three pages: page one is what gets built and the decisions owed, page two the data flow, the files and what moves along the arrows, page three the constraints, the risks, the build order, the failure cases and what done means. */
+  .page { min-height: 268mm; display: flex; flex-direction: column; gap: 10pt; break-after: page; }
+  .page:last-of-type { break-after: auto; }
+
+  .mast { border-bottom: 2px solid var(--ink); padding-bottom: 9pt; }
+  .eyebrow { display: flex; align-items: center; gap: 7pt; font: 600 8.5pt/1 var(--sans); }
+  .project { background: var(--ink); color: var(--paper); padding: 3pt 7pt; border-radius: 2pt; }
+  .state { padding: 2.5pt 7pt; border-radius: 9999px; font-size: 7.5pt; background: var(--panel); color: var(--muted); }
+  .when { color: var(--muted); font-weight: 400; }
+  .route { margin-left: auto; font: 400 8pt/1 var(--sans); color: var(--muted); }
+  h1 { font: 700 22pt/1.15 var(--sans); letter-spacing: -0.015em; margin: 10pt 0 5pt; text-wrap: balance; }
+  .lede { font-size: 11.5pt; line-height: 1.45; color: var(--muted); max-width: 160mm; }
+  .mast.mini { padding-bottom: 7pt; }
+  .mast.mini h1 { font-size: 15pt; margin: 8pt 0 0; }
+
+  h2 { font: 600 10.5pt/1.2 var(--sans); color: var(--ink); margin: 0 0 8pt; }
+  h2 .aside { font-weight: 400; font-size: 8pt; color: var(--faint); margin-left: 6pt; }
+
+  .kpis { display: grid; grid-template-columns: repeat(6, 1fr); border-top: 1px solid var(--rule); border-bottom: 1px solid var(--rule); }
+  .kpi { padding: 8pt 12pt 8pt; border-left: 1px solid var(--rule); font-family: var(--sans); }
+  .kpi:first-child { border-left: 0; padding-left: 0; }
+  .kpi .label { font-size: 8pt; color: var(--muted); }
+  .kpi .value { font-size: 16pt; font-weight: 600; line-height: 1.1; margin-top: 2pt; font-variant-numeric: tabular-nums; }
+  .kpi .sub { font-size: 7.5pt; color: var(--faint); margin-top: 1pt; }
+  .kpi.owed .value { color: var(--warn); }
+  .kpi-cap { font: 7.5pt/1.3 var(--sans); color: var(--faint); margin-top: 4pt; }
+
+  .ba { display: grid; grid-template-columns: 1fr 22pt 1fr; align-items: stretch; }
+  .ba .side { border-radius: 4pt; padding: 9pt 11pt 10pt; }
+  .ba .before { background: var(--panel); border: 1px solid var(--rule); }
+  .ba .after { background: var(--accent-soft); border: 1px solid var(--accent); }
+  .ba .tag { font: 600 8.5pt/1 var(--sans); color: var(--muted); margin-bottom: 6pt; }
+  .ba .after .tag { color: var(--accent); }
+  .ba .to { display: flex; align-items: center; justify-content: center; }
+  .ba .to path { fill: none; stroke: var(--accent); stroke-width: 1.8; }
+
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 18pt; }
+  .pair.limits { grid-template-columns: 1fr 1.1fr; }
+  .plain { margin: 0; padding-left: 13pt; }
+  .plain li { margin-bottom: 3pt; }
+  .plain li:last-child { margin-bottom: 0; }
+  .out li { color: var(--muted); }
+
+  .know { background: var(--warn-soft); border-left: 3px solid var(--warn); padding: 9pt 12pt; }
+  .know h2 { color: var(--warn); }
+  .know ol { margin: 0; padding-left: 14pt; }
+  .know li { margin-bottom: 5pt; }
+  .know li:last-child { margin-bottom: 0; }
+  .know strong { font-family: var(--sans); font-size: 9.5pt; }
+  .know .chip { display: inline-block; margin-left: 3pt; vertical-align: 1pt; background: var(--paper); color: var(--warn); }
+  .know.decided { background: var(--panel); border-left-color: var(--accent); }
+  .know.decided h2 { color: var(--ink); }
+  .know.decided .chip { color: var(--accent); }
+  .state.approved { background: var(--accent-soft); color: var(--accent); }
+
+  .figure svg .dot { fill: var(--paper); stroke: var(--accent); stroke-width: 1.2; }
+  .figure svg .num { font: 700 11px var(--sans); fill: var(--accent); }
+  .moves li { grid-template-columns: 14pt minmax(0, 0.8fr) minmax(0, 1.5fr) minmax(0, 1.3fr); font: 8.5pt/1.35 var(--sans); }
+  .moves .n { width: 13pt; height: 13pt; border: 1px solid var(--accent); border-radius: 9999px; color: var(--accent); font: 700 7.5pt/12pt var(--sans); text-align: center; align-self: center; }
+  .moves b { font-weight: 600; }
+  .moves span + span + span { color: var(--muted); }
+  .moves .headrow { border-top: 0; padding: 0 0 2pt; font-size: 7.5pt; color: var(--faint); }
+  .fails li { grid-template-columns: minmax(0, 0.8fr) minmax(0, 2fr); }
+  .fails b { font: 600 9pt/1.35 var(--sans); }
+
+  /* No side padding: the svg is exactly the 688px column, so one viewBox unit prints as one CSS pixel. */
+  .figure { display: flex; flex-direction: column; gap: 8pt; border-radius: 4pt; background: var(--figure); padding: 8pt 0 8pt; }
+  .figure.grow { flex: 1 1 auto; }
+  .figure .head { fill: var(--accent); }
+  .figure svg { display: block; width: 100%; height: auto; margin: auto 0; }
+  .figure svg text { font: 8.5pt var(--sans); fill: var(--ink); }
+  .figure svg .mono { font-family: var(--mono); font-weight: 600; }
+  .figure svg .cap { font-size: 8pt; fill: var(--muted); }
+  .figure svg .lane { font-size: 8pt; font-weight: 600; fill: var(--faint); }
+  .figure svg .box { fill: var(--panel); stroke: var(--rule); stroke-width: 1.2; }
+  .figure svg .new { fill: var(--accent-soft); stroke: var(--accent); stroke-width: 1.4; }
+  .figure svg .you { fill: var(--warn-soft); stroke: var(--warn); stroke-width: 1.2; }
+  .figure svg .bad { fill: var(--bad-soft); stroke: var(--bad); stroke-width: 1.2; }
+  .figure svg .arrow { stroke: var(--accent); stroke-width: 1.5; fill: none; marker-end: url(#head); }
+  .figure svg .back { stroke-dasharray: 4 3; }
+  .legend { display: flex; gap: 14pt; align-items: center; padding: 0 12pt; font: 7.5pt/1 var(--sans); color: var(--muted); }
+  .legend i { display: inline-block; width: 9pt; height: 9pt; border-radius: 2pt; vertical-align: -1.5pt; margin-right: 4pt; border: 1px solid; }
+  .legend .k-box { background: var(--panel); border-color: var(--rule); }
+  .legend .k-new { background: var(--accent-soft); border-color: var(--accent); }
+  .legend .k-you { background: var(--warn-soft); border-color: var(--warn); }
+  .legend .k-bad { background: var(--bad-soft); border-color: var(--bad); }
+  .legend .cap { margin-left: auto; color: var(--ink); font-size: 8pt; }
+  .bottom { margin-top: auto; }
+
+  .rows { list-style: none; margin: 0; padding: 0; }
+  .rows li { display: grid; gap: 8pt; align-items: baseline; padding: 3pt 0; border-top: 1px solid var(--rule); }
+  .files li { grid-template-columns: 172pt 46pt minmax(0, 1fr); }
+  .files .path { font: 8pt/1.3 var(--mono); color: var(--muted); overflow-wrap: break-word; }
+  .files .path b { color: var(--ink); font-weight: 600; }
+  .files .role { font-size: 9.5pt; line-height: 1.35; }
+  .tagged li { grid-template-columns: 1fr auto; }
+  .numbered { counter-reset: step; }
+  .numbered li { counter-increment: step; grid-template-columns: 18pt 1fr auto; }
+  .numbered li::before { content: counter(step); font: 600 10pt/1 var(--sans); color: var(--muted); }
+  .chip { font: 600 7.5pt/1 var(--sans); padding: 3pt 7pt; border-radius: 9999px; white-space: nowrap; justify-self: start; background: var(--panel); color: var(--muted); }
+  .tagged .chip, .numbered .chip { justify-self: end; }
+  .c-new, .c-follow { background: var(--accent-soft); color: var(--accent); }
+  .c-limit, .c-you { background: var(--warn-soft); color: var(--warn); }
+  .c-untested { background: var(--bad-soft); color: var(--bad); }
+
+  .stack { display: flex; height: 12pt; border-radius: 2pt; overflow: hidden; gap: 2pt; }
+  .stack span { display: block; }
+  .s-code { background: var(--accent); }
+  .s-page { background: var(--kind-config); }
+  .s-docs { background: var(--kind-docs); }
+  .s-tests { background: var(--kind-tests); }
+  .keys { list-style: none; margin: 8pt 0 0; padding: 0; font: 8.5pt/1.35 var(--sans); }
+  .keys li { display: grid; grid-template-columns: 9pt 14pt 1fr; gap: 5pt; align-items: baseline; margin-bottom: 3pt; }
+  .keys i { width: 8pt; height: 8pt; border-radius: 2pt; display: inline-block; align-self: start; margin-top: 2pt; }
+  .keys b { font-variant-numeric: tabular-nums; text-align: right; }
+  .keys span { color: var(--muted); }
+  .checks { list-style: none; margin: 0; padding: 0 0 0 11pt; border-left: 3px solid var(--accent); font: 8.5pt/1.4 var(--sans); }
+  .checks li { margin-bottom: 4pt; }
+  .checks li:last-child { margin-bottom: 0; }
+  .checks span { color: var(--muted); }
+
+  .foot { margin-top: auto; display: flex; justify-content: space-between; font: 7.5pt/1 var(--sans); color: var(--faint); border-top: 1px solid var(--rule); padding-top: 5pt; }
+  .bottom + .foot { margin-top: 0; }
+</style>
+</head>
+<body>
+<!-- Three page A4 feature brief, written before the first edit. Fill every placeholder comment, delete the guidance comments, keep the three page blocks and their order, render with tools/render_design.py and its PDF option. Tokens and intent: DESIGN.md next to this file. Set the title element to "Feature brief <repo> <slug>". -->
+
+<!-- Page one: what we build, for the person who gives the go. -->
+<section class="page">
+  <header class="mast">
+    <div class="eyebrow">
+      <span class="project"><!-- project name, the repository's short name --></span>
+      <span>Feature brief</span>
+      <!-- "proposed" until the person answers; after the go, class "state approved" and the word approved, on all three pages. -->
+      <span class="state">proposed</span>
+      <span class="when"><!-- date, for example 15 Dec 2026 --></span>
+      <span class="route">before the first edit</span>
+    </div>
+    <h1><!-- What the feature does for the reader, at most two lines, never a branch or a file name. --></h1>
+    <p class="lede"><!-- One sentence, at most two lines: what gets built and why it matters, in plain words. --></p>
+  </header>
+
+  <section>
+    <!-- Planned counts only, each equal to the length of its list on pages two and three. Never a line count or an effort guess. -->
+    <div class="kpis">
+      <div class="kpi"><div class="label">New files</div><div class="value"><!-- n --></div><div class="sub"><!-- three words at most --></div></div>
+      <div class="kpi"><div class="label">Changed files</div><div class="value"><!-- n --></div><div class="sub"><!-- three words at most --></div></div>
+      <div class="kpi"><div class="label">Build steps</div><div class="value"><!-- n --></div><div class="sub">page 3</div></div>
+      <div class="kpi"><div class="label">Constraints</div><div class="value"><!-- n --></div><div class="sub">page 3</div></div>
+      <div class="kpi"><div class="label">Risks</div><div class="value"><!-- n --></div><div class="sub"><!-- for example 1 not tested --></div></div>
+      <!-- Add the class owed to this tile while any decision is owed. -->
+      <div class="kpi"><div class="label">Decisions</div><div class="value"><!-- n --></div><div class="sub"><!-- n owed, n decided --></div></div>
+    </div>
+    <div class="kpi-cap">Planned counts, taken from the lists on pages 2 and 3. <!-- One more sentence only when a number needs it, for example a measured size with its command. --></div>
+  </section>
+
+  <section>
+    <h2>What changes for you</h2>
+    <div class="ba">
+      <div class="side before">
+        <div class="tag">Today</div>
+        <p><!-- Two or three short sentences: how it works or what hurts today. --></p>
+      </div>
+      <div class="to"><svg width="18" height="14" viewBox="0 0 18 14" aria-hidden="true"><path d="M1,7 H15 M10,2 L16,7 L10,12"/></svg></div>
+      <div class="side after">
+        <div class="tag">With this feature</div>
+        <p><!-- Two or three short sentences: how it will work once built. --></p>
+      </div>
+    </div>
+  </section>
+
+  <div class="pair">
+    <section>
+      <h2>In this build</h2>
+      <ul class="plain">
+        <!-- Two to four items, one line each (about 48 characters). -->
+        <li><!-- what gets built --></li>
+      </ul>
+    </section>
+    <section>
+      <h2>Not in this build</h2>
+      <ul class="plain out">
+        <!-- Two to four items, one line each: what a reader could expect and will not get. -->
+        <li><!-- what is left out --></li>
+      </ul>
+    </section>
+  </div>
+
+  <!-- While any decision is owed: class "know" and the heading "Decisions owed before the build, with my call first". Once all are taken: class "know decided", the heading "Decisions" and the date in the aside. No decisions: keep the box with one sentence, "None owed: the approach has no fork that is yours to take." -->
+  <section class="know">
+    <h2>Decisions owed before the build, with my call first</h2>
+    <ol>
+      <!-- At most four, each a bold lead of a few words, the recommended option first, the other option in one sentence, and a chip: "chip c-you" with the word owed, or "chip c-new" with the word decided. -->
+      <li><strong><!-- Lead. --></strong> <!-- The call and the other option. --> <span class="chip c-you">owed</span></li>
+    </ol>
+  </section>
+
+  <section class="bottom">
+    <h2>Where it sits <span class="aside"><!-- the larger flow this feature joins: a pipeline, a request path, a working routine --></span></h2>
+    <div class="figure">
+      <!-- A strip of five to seven boxes in a 688 wide viewBox, height 60: the larger flow from left to right, existing steps as box, this feature as new (make it wider), the person's steps as you. Two lines per box, centered: a label of at most 12 characters (17 in the wide box) and a caption of the same budget. Keep only the legend keys the strip uses. -->
+      <svg viewBox="0 0 688 60" role="img" aria-label="<!-- one sentence describing the strip -->">
+        <defs><marker id="head" markerWidth="7" markerHeight="7" refX="6" refY="3.5" orient="auto"><path d="M0,0 L7,3.5 L0,7 z" class="head"/></marker></defs>
+        <rect x="1" y="4" width="79" height="50" rx="4" class="box"/>
+        <text x="40" y="26" text-anchor="middle"><!-- step --></text>
+        <text x="40" y="43" text-anchor="middle" class="cap"><!-- caption --></text>
+        <path d="M82,29 L93,29" class="arrow"/>
+        <rect x="96" y="4" width="112" height="50" rx="4" class="new"/>
+        <text x="152" y="26" text-anchor="middle" font-weight="600"><!-- this feature --></text>
+        <text x="152" y="43" text-anchor="middle" class="cap"><!-- caption --></text>
+        <path d="M210,29 L221,29" class="arrow"/>
+        <rect x="224" y="4" width="80" height="50" rx="4" class="you"/>
+        <text x="264" y="26" text-anchor="middle"><!-- the person's step --></text>
+        <text x="264" y="43" text-anchor="middle" class="cap"><!-- caption --></text>
+      </svg>
+      <div class="legend"><span><i class="k-box"></i>exists today</span><span><i class="k-new"></i>this feature</span><span><i class="k-you"></i>your step</span><span class="cap"><!-- Optional caption, one sentence; delete the span when the strip needs none. --></span></div>
+    </div>
+  </section>
+  <footer class="foot"><span><!-- project -->, feature brief</span><span>page 1 of 3</span></footer>
+</section>
+
+<!-- Page two: how the data flows and what gets touched. -->
+<section class="page">
+  <header class="mast mini">
+    <div class="eyebrow">
+      <span class="project"><!-- project --></span>
+      <span>Feature brief</span>
+      <span class="state">proposed</span>
+      <span class="route"><!-- the area of the code, a few words --></span>
+    </div>
+    <h1>How the data flows and what gets touched</h1>
+  </header>
+
+  <section class="figure">
+    <!-- The data flow, in a 688 wide viewBox (one unit is one CSS pixel), height 240 to 322, at most twelve boxes in three lanes: what it reads on the left, what it does in the middle, what comes out on the right. Classes: box (exists today), new (this feature), you (a step the person takes), bad (a destructive outcome), arrow, back (a dashed return path, added to arrow), mono (code identifiers only), cap, lane. Budget about 6.2 units per character of sans text and 6.8 of mono, plus 12 of padding on each side of a box. Number every arrow that carries data with a dot (circle class dot, r 8, and a text class num centered 4 units below the circle's center); draw the dots last so no line crosses them. The numbers are the rows of the table below. -->
+    <svg viewBox="0 0 688 240" role="img" aria-label="<!-- two sentences describing the flow -->">
+      <text x="8" y="12" class="lane">What it reads</text>
+      <text x="236" y="12" class="lane">What it does</text>
+      <text x="496" y="12" class="lane">What comes out</text>
+
+      <rect x="8" y="24" width="168" height="46" rx="4" class="box"/>
+      <text x="20" y="43"><!-- source --></text>
+      <text x="20" y="59" class="cap"><!-- what it holds --></text>
+      <path d="M176,47 L232,47" class="arrow"/>
+
+      <rect x="236" y="24" width="204" height="150" rx="4" class="new"/>
+      <text x="248" y="46" class="mono"><!-- the new part --></text>
+      <text x="248" y="64" class="cap"><!-- one line --></text>
+      <text x="248" y="96"><tspan font-weight="600">1</tspan>  <!-- first thing it does --></text>
+      <text x="248" y="120"><tspan font-weight="600">2</tspan>  <!-- second --></text>
+
+      <path d="M440,47 L492,47" class="arrow"/>
+      <rect x="496" y="24" width="184" height="46" rx="4" class="box"/>
+      <text x="508" y="43"><!-- sink --></text>
+      <text x="508" y="59" class="cap"><!-- where it lives --></text>
+
+      <circle cx="199" cy="47" r="8" class="dot"/><text x="199" y="51" text-anchor="middle" class="num">1</text>
+      <circle cx="461" cy="47" r="8" class="dot"/><text x="461" y="51" text-anchor="middle" class="num">2</text>
+    </svg>
+    <div class="legend"><span><i class="k-box"></i>exists today</span><span><i class="k-new"></i>this feature</span><span><i class="k-you"></i>your step</span><span><i class="k-bad"></i>destructive outcome</span><span class="cap"><!-- Optional caption, one sentence. Delete legend keys the diagram does not use. --></span></div>
+  </section>
+
+  <section>
+    <h2>What gets touched <span class="aside"><!-- n new and n changed files, and where they sit --></span></h2>
+    <ul class="rows files">
+      <!-- One row per file, new files first, at most eight rows; past eight files, one row per folder with its file count, and a last "n other files" row when that is still past eight. Put <wbr> after each slash and bold the file name. Chip: "chip c-new" new, "chip" changed, "chip c-untested" deleted. The role is one line, about 60 characters. -->
+      <li><span class="path"><!-- folder/ --><wbr><b><!-- file --></b></span><span class="chip c-new">new</span><span class="role"><!-- what this file does in the feature --></span></li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>What moves along the arrows <span class="aside">the numbers match the diagram</span></h2>
+    <ul class="rows moves">
+      <!-- One row per numbered arrow, at most seven. Form and size: the shape of the data and a measured or planned volume (rows a day, bytes, a schema name), never a guess without its arithmetic. Where it lives: the store or the place it ends, and whether it is only read. Each cell is one line. -->
+      <li class="headrow"><span></span><span>What moves</span><span>Form and size</span><span>Where it lives</span></li>
+      <li><span class="n">1</span><b><!-- what moves --></b><span><!-- form and size --></span><span><!-- where it lives --></span></li>
+    </ul>
+  </section>
+
+  <footer class="foot"><span><!-- project -->, feature brief</span><span>page 2 of 3</span></footer>
+</section>
+
+<!-- Page three: constraints, risks, the build order, failure, done means. -->
+<section class="page">
+  <header class="mast mini">
+    <div class="eyebrow">
+      <span class="project"><!-- project --></span>
+      <span>Feature brief</span>
+      <span class="state">proposed</span>
+      <span class="route"><!-- the area of the code, same as page two --></span>
+    </div>
+    <h1>Constraints, risks and the build order</h1>
+  </header>
+
+  <section>
+    <h2>Constraints <span class="aside">what bounds the build, and where each comes from</span></h2>
+    <ul class="rows tagged">
+      <!-- Three to six, one line each, with the source as a chip of one or two words: house rule, platform, compatibility, budget, design, security, data contract. -->
+      <li><span><!-- constraint --></span><span class="chip"><!-- source --></span></li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Risks and gaps</h2>
+    <ul class="rows tagged">
+      <!-- Two to five, one line each, with a state: "chip c-limit" known limit (by design), "chip c-untested" not tested (nothing proves it yet), "chip c-follow" later, on your go (outside this build), "chip" accepted. -->
+      <li><span><!-- risk and what holds it --></span><span class="chip c-limit">known limit</span></li>
+    </ul>
+  </section>
+
+  <section>
+    <h2>Build order</h2>
+    <ol class="rows numbered">
+      <!-- Three to six steps in the order they will happen, one line each, with who does it: "chip c-you" for the person, "chip" for the implementer or the session model by name. The person's go is step one while the brief is proposed. -->
+      <li><span><!-- step --></span><span class="chip"><!-- who --></span></li>
+    </ol>
+  </section>
+
+  <section>
+    <h2>When it goes wrong</h2>
+    <ul class="rows fails">
+      <!-- Two to four failure cases of the feature once it runs: the failure in a few bold words, then what the feature does about it in one line. -->
+      <li><b><!-- what fails --></b><span><!-- what happens then --></span></li>
+    </ul>
+  </section>
+
+  <div class="pair limits bottom">
+    <section>
+      <h2>Who writes what <span class="aside"><!-- n planned files by kind --></span></h2>
+      <!-- One segment per kind present, flex equal to its file count: s-code (source, the implementer), s-page (pages and CSS, the session model), s-docs (docs, rules, config), s-tests. One key line per segment. -->
+      <div class="stack" role="img" aria-label="<!-- n planned files: counts per kind -->">
+        <span class="s-code" style="flex:0"></span>
+      </div>
+      <ul class="keys">
+        <li><i class="s-code"></i><b><!-- n --></b><span><!-- kind, and who writes it --></span></li>
+      </ul>
+    </section>
+    <section>
+      <h2>Done means</h2>
+      <ul class="checks">
+        <!-- Two to four checks that can be run: a command and the value it must print, a test count, a file that exists. One line each. -->
+        <li><!-- check --></li>
+      </ul>
+    </section>
+  </div>
+
+  <footer class="foot"><span><!-- project -->, feature brief</span><span>page 3 of 3</span></footer>
+</section>
+
+</body>
+</html>
