@@ -183,7 +183,9 @@ class RenderDesignTest(unittest.TestCase):
                 self.assertEqual(render_design.main([str(target), "--pdf"]), 1)
             self.assertIn("no such file:", error.getvalue())
             target.write_text(HTML, encoding="utf-8")
-            with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), contextlib.redirect_stderr(io.StringIO()) as error:
+            with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), \
+                    mock.patch.object(render_design, "playwright_install_hint", return_value=render_design.PLAYWRIGHT_INSTALL_HINT), \
+                    contextlib.redirect_stderr(io.StringIO()) as error:
                 self.assertEqual(render_design.main([str(target), "--pdf"]), 2)
             self.assertEqual(error.getvalue(), render_design.PLAYWRIGHT_INSTALL_HINT + "\n")
             factory = mock.MagicMock()
@@ -233,7 +235,9 @@ class RenderDesignTest(unittest.TestCase):
         for message in ("Launch failed\nExecutable doesn't exist at browser path", "Launch failed\nRun playwright install chromium"):
             with self.subTest(message=message), tempfile.TemporaryDirectory() as folder:
                 module = mock.Mock(sync_playwright=mock.Mock(side_effect=RuntimeError(message)))
-                with mock.patch.dict(sys.modules, {"playwright.sync_api": module}), contextlib.redirect_stderr(io.StringIO()) as error:
+                with mock.patch.dict(sys.modules, {"playwright.sync_api": module}), \
+                        mock.patch.object(render_design, "playwright_install_hint", return_value=render_design.PLAYWRIGHT_INSTALL_HINT), \
+                        contextlib.redirect_stderr(io.StringIO()) as error:
                     self.assertEqual(render_design.main(["https://example.test", "--out", folder]), 2)
                 self.assertEqual(error.getvalue(), message + "\n" + render_design.PLAYWRIGHT_INSTALL_HINT + "\n")
 
@@ -251,13 +255,31 @@ class RenderDesignTest(unittest.TestCase):
             self.assertEqual(render_design.main([str(missing)]), 1)
         self.assertEqual(error.getvalue(), f"render_design: no such file: {missing.resolve()}\n")
 
+    def test_playwright_install_hint(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.multiple(sys, prefix=folder, base_prefix=folder), \
+                mock.patch("sysconfig.get_path", return_value=folder) as get_path:
+            self.assertEqual(render_design.playwright_install_hint(), render_design.PLAYWRIGHT_INSTALL_HINT)
+            get_path.assert_called_once_with("stdlib")
+            (Path(folder) / "EXTERNALLY-MANAGED").touch()
+            self.assertEqual(render_design.playwright_install_hint(), render_design.PLAYWRIGHT_INSTALL_HINT_MANAGED)
+            with mock.patch.object(sys, "prefix", str(Path(folder) / "venv")):
+                self.assertEqual(render_design.playwright_install_hint(), render_design.PLAYWRIGHT_INSTALL_HINT)
+            get_path.side_effect = OSError("unavailable")
+            self.assertEqual(render_design.playwright_install_hint(), render_design.PLAYWRIGHT_INSTALL_HINT)
+
     def test_missing_playwright_exits_two(self):
         with tempfile.TemporaryDirectory() as folder:
             target = Path(folder) / "sample.html"
             target.write_text(HTML, encoding="utf-8")
-            with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), contextlib.redirect_stderr(io.StringIO()) as error:
-                self.assertEqual(render_design.main([str(target)]), 2)
-        self.assertEqual(error.getvalue(), "render_design: Playwright is not installed; run: pip install playwright && playwright install chromium\n")
+            with mock.patch.dict(sys.modules, {"playwright.sync_api": None}), \
+                    mock.patch.multiple(sys, prefix=folder, base_prefix=folder), mock.patch("sysconfig.get_path", return_value=folder):
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(render_design.main([str(target)]), 2)
+                self.assertEqual(error.getvalue(), "render_design: Playwright is not installed; run: pip install playwright && playwright install chromium\n")
+                (Path(folder) / "EXTERNALLY-MANAGED").touch()
+                with contextlib.redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(render_design.main([str(target)]), 2)
+                self.assertEqual(error.getvalue(), "render_design: Playwright is not installed; run: pip install --break-system-packages playwright && playwright install chromium\n")
 
     def test_render_html_and_reduced_motion(self):
         try:

@@ -987,11 +987,11 @@ class PRReviewTest(unittest.TestCase):
         config = next(item for item in runner.DEFAULT_REVIEWERS if item["name"] == "sonnet")
         self.assertEqual(config, {
             "name": "sonnet",
-            "cmd": 'claude -p --model claude-sonnet-5-5 --effort medium --no-session-persistence --max-turns 1 --tools "" --append-system-prompt "Reply with the JSON findings array only, no prose."',
+            "cmd": 'claude -p --model claude-sonnet-5-6 --effort medium --no-session-persistence --max-turns 1 --tools "" --append-system-prompt "Reply with the JSON findings array only, no prose."',
             "stdin": True,
         })
         tokens = runner.command_tokens(config["cmd"])
-        self.assertEqual(tokens[tokens.index("--model") + 1], "claude-sonnet-5-5")
+        self.assertEqual(tokens[tokens.index("--model") + 1], "claude-sonnet-5-6")
         self.assertEqual(tokens[tokens.index("--effort") + 1], "medium")
         self.assertIn("--no-session-persistence", tokens)
         self.assertEqual(tokens[tokens.index("--max-turns") + 1], "1")

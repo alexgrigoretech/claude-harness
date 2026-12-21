@@ -8,6 +8,17 @@ from urllib.parse import urlsplit
 
 
 PLAYWRIGHT_INSTALL_HINT = "render_design: Playwright is not installed; run: pip install playwright && playwright install chromium"
+PLAYWRIGHT_INSTALL_HINT_MANAGED = "render_design: Playwright is not installed; run: pip install --break-system-packages playwright && playwright install chromium"
+
+
+def playwright_install_hint():
+    try:
+        import sysconfig
+        if sys.prefix == sys.base_prefix and (Path(sysconfig.get_path("stdlib")) / "EXTERNALLY-MANAGED").is_file():
+            return PLAYWRIGHT_INSTALL_HINT_MANAGED
+    except Exception:
+        pass
+    return PLAYWRIGHT_INSTALL_HINT
 
 
 def positive_integer(value):
@@ -90,7 +101,7 @@ def main(argv=None):
         try:
             from playwright.sync_api import TimeoutError as PlaywrightTimeoutError, sync_playwright
         except ImportError:
-            print(PLAYWRIGHT_INSTALL_HINT, file=sys.stderr)
+            print(playwright_install_hint(), file=sys.stderr)
             return 2
 
         def prepare_page(page):
@@ -158,7 +169,7 @@ def main(argv=None):
         message = str(exc) or type(exc).__name__
         print(message, file=sys.stderr)
         if "Executable doesn't exist" in message or "playwright install" in message:
-            print(PLAYWRIGHT_INSTALL_HINT, file=sys.stderr)
+            print(playwright_install_hint(), file=sys.stderr)
             return 2
         return 1
     return 0

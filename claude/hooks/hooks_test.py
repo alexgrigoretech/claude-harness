@@ -7784,6 +7784,45 @@ class InstallerTests(unittest.TestCase):
         environment = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(home / ".gitconfig"), HOME=str(home))
         return subprocess.run(["git", "config", "--get-all", key], cwd=cwd or home, env=environment, capture_output=True, text=True, timeout=scaled(10))
 
+    def test_installed_commands_preserve_interpreter_symlink(self):
+        with self.gh_credentials_fixture() as (module, installer, home):
+            link = home / "python"
+            try:
+                link.symlink_to(sys.executable)
+            except (OSError, NotImplementedError) as exc:
+                self.skipTest(f"symlink creation unavailable: {exc}")
+
+            machine = {"gh_account": "personal"}
+            (home / ".git").mkdir()
+            options = {"git_hooks": home, "home": home, "dry_run": False, "gitleaks": None}
+
+            def install(executable, settings):
+                with mock.patch.object(sys, "executable", str(executable)):
+                    settings = module.merge_settings(settings, machine, home)
+                    module.install_gh_credentials(installer, machine)
+                    with mock.patch.object(shutil, "which", return_value=None):
+                        module.install_git_hooks(options)
+                return settings, (home / ".gitconfig").read_bytes(), (home / ".git/hooks/commit-msg").read_bytes()
+
+            fresh = install(link, {})
+            commands = [
+                hook["command"]
+                for entries in fresh[0]["hooks"].values()
+                for entry in entries
+                for hook in entry["hooks"]
+            ]
+            self.assertTrue(commands)
+            for command in commands:
+                self.assertTrue(command.startswith(f'"{link.as_posix()}" '), command)
+            for host in ("github.com", "gist.github.com"):
+                helpers = self.gh_config(home, f"credential.https://{host}.helper")
+                self.assertEqual(helpers.returncode, 0, helpers.stderr)
+                self.assertEqual(helpers.stdout.splitlines()[1], f'!"{link.as_posix()}" -I "{home.as_posix()}/.claude/hooks/gh_credential_helper.py"')
+            self.assertIn(f'exec "{link.as_posix()}" '.encode(), fresh[2])
+
+            previous, _, _ = install(link.resolve(), {})
+            self.assertEqual(install(link, previous), fresh)
+
     def test_gh_credentials_block_and_fragments(self):
         with self.gh_credentials_fixture() as (module, installer, home):
             machine = {"gh_accounts": {"~/projects/nested": "nested", "default": "personal", "~/projects": "work"}}
@@ -7795,7 +7834,7 @@ class InstallerTests(unittest.TestCase):
             for host in ("github.com", "gist.github.com"):
                 helpers = self.gh_config(home, f"credential.https://{host}.helper")
                 self.assertEqual(helpers.returncode, 0, helpers.stderr)
-                interpreter = str(Path(sys.executable).resolve()).replace("\\", "/")
+                interpreter = os.path.abspath(sys.executable).replace("\\", "/")
                 self.assertEqual(helpers.stdout.splitlines(), ["", f'!"{interpreter}" -I "{home.as_posix()}/.claude/hooks/gh_credential_helper.py"', '!gh auth git-credential'])
                 for folder, expected in (("elsewhere", "personal"), ("projects/repo", "work"), ("projects/nested/repo", "nested")):
                     repo = home / folder
@@ -8679,6 +8718,55 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
         self.assertEqual((home / ".codex" / "AGENTS.md").read_bytes(), content)
 
+    @unittest.skipUnless((REPO / "codex").is_dir(), "codex folder is absent from this bundle")
+    def test_codex_agents_excluded_in_real_and_dry_run(self):
+        copied = self.copy_codex_effort_repo("codex-excluded-repo")
+        self.assertTrue((copied / "codex" / "AGENTS.md").is_file())
+        path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(path)
+        machine["codex_effort"] = None
+        for name, entry, extra in (("real", "codex/", []), ("dry", "CODEX/", ["--dry-run"])):
+            with self.subTest(name=name):
+                machine["bundle_exclude"] = [entry]
+                path.write_text(json.dumps(machine), encoding="utf-8")
+                home = self.new_home(f"codex-excluded-{name}-home")
+                result = self.run_install(home, copied, extra)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                destination = home / ".codex" / "AGENTS.md"
+                actions = [line for line in result.stdout.splitlines() if line.startswith(f"ACTION  {destination}  ")]
+                self.assertEqual(actions, [f"ACTION  {destination}  (skipped (codex/ is excluded for this machine))"])
+                self.assertFalse((home / ".codex").exists())
+
+    def test_codex_agents_excluded_without_source_is_silent(self):
+        copied = self.copy_codex_effort_repo("codex-absent-repo")
+        if (copied / "codex").is_dir():
+            shutil.rmtree(copied / "codex")
+        path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(path)
+        machine["codex_effort"] = None
+        machine["bundle_exclude"] = ["codex/"]
+        path.write_text(json.dumps(machine), encoding="utf-8")
+        home = self.new_home("codex-absent-home")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertNotIn(".codex", result.stdout + result.stderr)
+        self.assertFalse((home / ".codex").exists())
+
+    @unittest.skipUnless((REPO / "codex").is_dir(), "codex folder is absent from this bundle")
+    def test_codex_agents_copied_when_local_exclusions_name_only_the_skill(self):
+        copied = self.copy_codex_effort_repo("codex-included-repo")
+        path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(path)
+        machine["codex_effort"] = None
+        machine["bundle_exclude"] = ["codex/"]
+        path.write_text(json.dumps(machine), encoding="utf-8")
+        local = copied / "machines" / f"{TEST_MACHINE}.local.json"
+        local.write_text(json.dumps({"bundle_exclude": ["codex"]}), encoding="utf-8")
+        home = self.new_home("codex-included-home")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertEqual((home / ".codex" / "AGENTS.md").read_bytes(), (copied / "codex" / "AGENTS.md").read_bytes())
+
     @unittest.skipUnless(BUNDLE_BUILD_TESTS, "bundle creation requires repository terms")
     def test_bundle_without_codex_sources_succeeds(self):
         module, copied, home, machine, folder = self.pack_fixture("packs-bundle-no-codex")
@@ -8842,7 +8930,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_empty_home_install(self):
         home = self.new_home("empty-home")
-        copied = self.copy_repo_without_local_machine_files("empty-repo")
+        copied = self.copy_codex_effort_repo("empty-repo")
         result = self.run_install(home, repo=copied)
         self.assertEqual(result.returncode, 0, result.stderr)
         for path in (
@@ -8873,7 +8961,7 @@ class InstallerTests(unittest.TestCase):
             for entry in entries
             for hook in entry["hooks"]
         ]
-        interpreter = str(Path(sys.executable).resolve()).replace("\\", "/")
+        interpreter = os.path.abspath(sys.executable).replace("\\", "/")
         self.assertTrue(all(interpreter in command for command in commands))
         machine = read_json_test(copied / "machines" / f"{TEST_MACHINE}.json")
         self.assertTrue(
@@ -8885,7 +8973,20 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(settings["modelSettings"]["claude-fable-5-1"]["effortLevel"], "medium")
         installed_machine = read_json_test(home / ".claude" / "local" / "machine.json")
         self.assertEqual(installed_machine["codex_effort"], "high")
-        self.assertEqual(installed_machine["claude_effort"], machine.get("claude_effort", {"claude-fable-5-1": "medium", "claude-opus-5-5": "high", "claude-sonnet-5-5": "medium", "claude-haiku-5-5": "medium"}))
+        expected_effort = machine.get("claude_effort", {
+            "claude-fable-5-2": "medium",
+            "claude-fable-5-1": "medium",
+            "claude-opus-5-6": "high",
+            "claude-opus-5-5": "high",
+            "claude-sonnet-5-6": "medium",
+            "claude-sonnet-5-5": "medium",
+            "claude-haiku-5-5": "medium",
+        })
+        self.assertEqual(installed_machine["claude_effort"], expected_effort)
+        self.assertEqual(
+            {model: settings["modelSettings"][model]["effortLevel"] for model in expected_effort},
+            expected_effort,
+        )
         self.assertFalse((home / ".codex" / "config.toml").exists())
         self.assertIn(f'ACTION  {home / ".codex" / "config.toml"}  (skipped (no ~/.codex/config.toml))', result.stdout)
         self.assertNotIn("autoMode", settings)
@@ -9292,7 +9393,13 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(after_tree, before_tree)
         statuses = [line for line in second.stdout.splitlines() if line.startswith("ACTION")]
         self.assertTrue(statuses)
-        self.assertTrue(all("(unchanged)" in line or "(skipped)" in line or "(skipped (no ~/.codex/config.toml))" in line for line in statuses))
+        allowed = (
+            "  (unchanged)",
+            "  (skipped)",
+            "  (skipped (no ~/.codex/config.toml))",
+            "  (skipped (codex/ is excluded for this machine))",
+        )
+        self.assertTrue(all(line.endswith(allowed) for line in statuses))
         self.assertEqual(len(list((home / ".claude" / "local").glob("backup-*"))), 1)
 
     def test_statusline_default_install_and_replacement(self):
@@ -9511,6 +9618,7 @@ class InstallerTests(unittest.TestCase):
         path = copied / "machines" / f"{TEST_MACHINE}.json"
         machine = read_json_test(path)
         machine.pop("codex_model", None)
+        machine.pop("codex_effort", None)
         machine.pop("claude_effort", None)
         path.write_text(json.dumps(machine), encoding="utf-8")
         return copied
@@ -10212,8 +10320,11 @@ class InstallerTests(unittest.TestCase):
         self.assertIn(f"ACTION  {config}  (written)", output.getvalue())
         settings = module.merge_settings({}, {}, home)
         self.assertEqual(settings["modelSettings"], {
+            "claude-fable-5-2": {"effortLevel": "medium"},
             "claude-fable-5-1": {"effortLevel": "medium"},
+            "claude-opus-5-6": {"effortLevel": "high"},
             "claude-opus-5-5": {"effortLevel": "high"},
+            "claude-sonnet-5-6": {"effortLevel": "medium"},
             "claude-sonnet-5-5": {"effortLevel": "medium"},
             "claude-haiku-5-5": {"effortLevel": "medium"},
         })
@@ -10988,6 +11099,9 @@ class InstallerTests(unittest.TestCase):
                     self.assertIn("chromium.launch(headless=True)", arguments[0][2])
                     self.assertIn("browser.close()", arguments[0][2])
                     self.assertIn("manager.stop()", arguments[0][2])
+                    self.assertIn("EXTERNALLY-MANAGED", arguments[0][2])
+                    self.assertIn("base_prefix", arguments[0][2])
+                    self.assertIn("sysconfig", arguments[0][2])
                     self.assertEqual(keywords["cwd"], str(Path.home()))
                     self.assertEqual(keywords["timeout"], 60)
                     self.assertTrue(keywords["capture_output"])
@@ -10997,7 +11111,13 @@ class InstallerTests(unittest.TestCase):
         with self.gh_credentials_fixture() as (module, installer, home):
             interpreter = "python3"
             expected = f"design: Playwright missing; run: {interpreter} -m pip install playwright, then {interpreter} -m playwright install chromium"
-            for failure in (subprocess.CompletedProcess([], 1, "", "failure"), subprocess.TimeoutExpired([], 60), OSError("unavailable")):
+            for failure in (
+                subprocess.CompletedProcess([], 1, "", "failure"),
+                subprocess.CompletedProcess([], 1, "externally-managed\nextra", ""),
+                subprocess.CompletedProcess([], 1, "something else", ""),
+                subprocess.TimeoutExpired([], 60),
+                OSError("unavailable"),
+            ):
                 with self.subTest(failure=failure):
                     with mock.patch.object(module.subprocess, "run") as run:
                         if isinstance(failure, Exception):
@@ -11007,6 +11127,21 @@ class InstallerTests(unittest.TestCase):
                         self.assertEqual(module.design_report_line({"python": interpreter}, REPO), expected)
                         self.assertEqual(run.call_args.args[0], [interpreter, "-c", mock.ANY])
                         self.assertEqual(run.call_args.kwargs["cwd"], str(Path.home()))
+
+    def test_design_report_probe_failure_checks_current_interpreter(self):
+        import sysconfig
+
+        with self.gh_credentials_fixture() as (module, installer, home):
+            with mock.patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", "")) as run:
+                module.design_report_line({}, REPO)
+            script = "import sys\nsys.modules['playwright'] = None\n" + run.call_args.args[0][2]
+            result = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, timeout=scaled(60))
+            try:
+                managed = sys.prefix == sys.base_prefix and (Path(sysconfig.get_path("stdlib")) / "EXTERNALLY-MANAGED").is_file()
+            except Exception:
+                managed = False
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(result.stdout, "externally-managed\n" if managed else "")
 
     def test_design_interpreter_commands_quote_whitespace(self):
         with self.gh_credentials_fixture() as (module, installer, home):
@@ -11022,8 +11157,11 @@ class InstallerTests(unittest.TestCase):
                         report = module.design_report_line(machine, REPO)
                     self.assertEqual(run.call_args.args[0], [interpreter, "-c", mock.ANY])
                     self.assertEqual(report, f"design: Playwright missing; run: {command} -m pip install playwright, then {command} -m playwright install chromium")
+                    with mock.patch.object(module.subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "externally-managed\n", "")):
+                        report = module.design_report_line(machine, REPO)
+                    self.assertEqual(report, f"design: Playwright missing; run: {command} -m pip install --break-system-packages playwright, then {command} -m playwright install chromium")
                     text = module.bundle_install_text(TEST_MACHINE, "date", "commit", "gate", machine=machine)
-                    self.assertIn(f"4. Design renders need Playwright: run {command} -m pip install playwright, then {command} -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is.\n", text)
+                    self.assertIn(f"4. Design renders need Playwright: run {command} -m pip install playwright, then {command} -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is, and where pip refuses the first command because the interpreter is externally managed, the design line install.py prints carries the flag to add.\n", text)
 
     def test_design_report_resolves_relative_interpreter_against_repo(self):
         with self.gh_credentials_fixture() as (module, installer, home):
@@ -11051,7 +11189,7 @@ class InstallerTests(unittest.TestCase):
                             self.assertTrue(steps[-1][1].startswith("Restart"))
                             if design:
                                 self.assertTrue(steps[-3][1].startswith("Real run:"))
-                                self.assertEqual(steps[-2][1], "Design renders need Playwright: run fixture/python.exe -m pip install playwright, then fixture/python.exe -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is.")
+                                self.assertEqual(steps[-2][1], "Design renders need Playwright: run fixture/python.exe -m pip install playwright, then fixture/python.exe -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is, and where pip refuses the first command because the interpreter is externally managed, the design line install.py prints carries the flag to add.")
                             else:
                                 self.assertNotIn("Playwright", text)
 
@@ -11318,6 +11456,57 @@ class InstallerTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr or result.stdout)
                 self.assertEqual(result.stdout.splitlines()[-1], f"bundle refused: {source}: harvest must be true or false")
                 self.assertFalse(bundle.exists())
+
+    @unittest.skipUnless((REPO / "tools" / "outside_review.py").is_file(), "plan tooling is absent from this bundle")
+    def test_install_refuses_invalid_outside_review(self):
+        copied = self.copy_repo_without_local_machine_files("outside-review-repo")
+        home = self.base / "outside-review-home"
+        home.mkdir()
+        local = copied / "machines" / f"{TEST_MACHINE}.local.json"
+        local.write_text(json.dumps({"outside_review": {"reviewer": {"ssh": ""}}}), encoding="utf-8")
+        result = self.run_install(home, copied)
+        self.assertEqual(result.returncode, 2, result.stderr or result.stdout)
+        self.assertIn(f"{local.name}: outside_review.reviewer.ssh", result.stdout)
+        self.assertEqual(list(home.iterdir()), [])
+
+    @unittest.skipUnless(BUNDLE_BUILD_TESTS, "bundle creation requires repository terms")
+    def test_install_refuses_outside_review_without_plan_tools(self):
+        copied = self.copy_repo_without_local_machine_files("outside-review-no-tool-repo")
+        machine_path = copied / "machines" / f"{TEST_MACHINE}.json"
+        machine = read_json_test(machine_path)
+        machine["plan_tools"] = False
+        machine_path.write_text(json.dumps(machine), encoding="utf-8")
+        folder = self.base / "outside-review-no-tool"
+        result = self.run_bundle(copied, folder)
+        self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+        self.assertFalse((folder / "tools/outside_review.py").exists())
+        local = folder / "machines" / f"{TEST_MACHINE}.local.json"
+        local.write_text(json.dumps({"outside_review": {}}), encoding="utf-8")
+        home = self.new_home("outside-review-no-tool-home")
+        result = subprocess.run(
+            [sys.executable, str(folder / "install.py"), "--machine", TEST_MACHINE, "--home", str(home), "--no-tests"],
+            cwd=folder, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2, result.stderr or result.stdout)
+        self.assertEqual(result.stdout, f"install refused: {local}: outside_review needs tools/outside_review.py, which this install does not carry\n")
+        self.assertEqual(result.stderr, "")
+
+    @unittest.skipUnless(BUNDLE_BUILD_TESTS, "bundle creation requires repository terms")
+    def test_bundle_outside_review_follows_plan_tools(self):
+        copied = self.copy_repo_without_local_machine_files("bundle-outside-review-repo")
+        local = copied / "machines" / f"{TEST_MACHINE}.local.json"
+        for enabled in (False, True):
+            with self.subTest(plan_tools=enabled):
+                local.write_text(json.dumps({"plan_tools": enabled}), encoding="utf-8")
+                bundle = self.base / f"bundle-outside-review-{enabled}.zip"
+                result = self.run_bundle(copied, bundle)
+                self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+                with zipfile.ZipFile(bundle) as archive:
+                    names = archive.namelist()
+                for name in ("tools/outside_review.py", "tools/outside_review_test.py"):
+                    self.assertEqual(name in names, enabled, name)
+                self.assertEqual(any(name.startswith("claude/skills/outside-review/") for name in names), enabled)
+                self.assertEqual("claude/skills/sky/SKILL.md" in names, enabled)
 
     @unittest.skipUnless(BUNDLE_BUILD_TESTS, "bundle creation requires repository terms")
     def test_bundle_plan_tools_false_omits_only_plan_tooling(self):

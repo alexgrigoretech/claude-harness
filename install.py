@@ -18,7 +18,15 @@ from urllib.parse import unquote
 REPO_ROOT = Path(__file__).resolve().parent
 STATUSLINE_COMMAND = "bash ~/.claude/statusline-command.sh"
 DEFAULT_CODEX_EFFORT = "high"
-DEFAULT_CLAUDE_EFFORT = {"claude-fable-5-1": "medium", "claude-opus-5-5": "high", "claude-sonnet-5-5": "medium", "claude-haiku-5-5": "medium"}
+DEFAULT_CLAUDE_EFFORT = {
+    "claude-fable-5-2": "medium",
+    "claude-fable-5-1": "medium",
+    "claude-opus-5-6": "high",
+    "claude-opus-5-5": "high",
+    "claude-sonnet-5-6": "medium",
+    "claude-sonnet-5-5": "medium",
+    "claude-haiku-5-5": "medium",
+}
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -145,8 +153,16 @@ def design_report_line(machine, repo) -> str:
         "        manager.stop()\n"
         "    print(installed)\n"
         "except Exception:\n"
+        "    try:\n"
+        "        import sys, sysconfig\n"
+        "        from pathlib import Path\n"
+        "        if sys.prefix == sys.base_prefix and (Path(sysconfig.get_path('stdlib')) / 'EXTERNALLY-MANAGED').is_file():\n"
+        "            print('externally-managed')\n"
+        "    except Exception:\n"
+        "        pass\n"
         "    raise SystemExit(1)\n"
     )
+    pip_flag = ""
     try:
         if any(separator in interpreter for separator in ("/", "\\")) and not (Path(interpreter).is_absolute() or PureWindowsPath(interpreter).is_absolute()):
             interpreter = str((Path(repo) / interpreter).resolve())
@@ -158,10 +174,12 @@ def design_report_line(machine, repo) -> str:
         version = completed.stdout.strip()
         if completed.returncode == 0 and version and len(version.splitlines()) == 1:
             return f"design: Playwright {version} with Chromium ready"
+        if completed.returncode != 0 and version == "externally-managed":
+            pip_flag = " --break-system-packages"
     except Exception:
         pass
     command = quoted_command_path(interpreter)
-    return f"design: Playwright missing; run: {command} -m pip install playwright, then {command} -m playwright install chromium"
+    return f"design: Playwright missing; run: {command} -m pip install{pip_flag} playwright, then {command} -m playwright install chromium"
 
 
 def validate_packs(machine, repo, source_for_key):
@@ -368,6 +386,19 @@ def validate_remote(machine, source_for_key):
         raise ValueError(f"{source_for_key('remote')}: {exc}") from exc
 
 
+def validate_outside_review(machine, source_for_key):
+    if "outside_review" not in machine:
+        return
+    if not (REPO_ROOT / "tools/outside_review.py").is_file():
+        raise ValueError(f"{source_for_key('outside_review')}: outside_review needs tools/outside_review.py, which this install does not carry")
+    from tools.outside_review import validate_outside_review_block
+
+    try:
+        validate_outside_review_block(machine["outside_review"])
+    except ValueError as exc:
+        raise ValueError(f"{source_for_key('outside_review')}: {exc}") from exc
+
+
 def read_local_machine(path, label=None):
     try:
         machine = read_json(path)
@@ -567,15 +598,20 @@ class Installer:
         return True
 
 
-def command_path(path):
-    value = str(Path(path).resolve()).replace("\\", "/")
+def interpreter_path(path):
+    # Keep the stable symlink because a Python upgrade can remove its target.
+    return os.path.abspath(path).replace("\\", "/")
+
+
+def command_path(path, *, interpreter=False):
+    value = interpreter_path(path) if interpreter else str(Path(path).resolve()).replace("\\", "/")
     return f'"{value}"' if " " in value else value
 
 
 def command_hook(interpreter, hook_path, *arguments):
     return {
         "type": "command",
-        "command": " ".join((command_path(interpreter), command_path(hook_path), *arguments)),
+        "command": " ".join((command_path(interpreter, interpreter=True), command_path(hook_path), *arguments)),
         "timeout": 10,
     }
 
@@ -678,7 +714,7 @@ def install_gh_credentials(installer, machine):
     if accounts:
         newline_match = re.search(rb"\r?\n", previous.group() if previous else original)
         newline = newline_match.group().decode() if newline_match else "\n"
-        interpreter = str(Path(sys.executable).resolve()).replace("\\", "/")
+        interpreter = interpreter_path(sys.executable)
         helper_path = (installer.home / ".claude/hooks/gh_credential_helper.py").resolve().as_posix()
         helper = git_config_value(f'!"{interpreter}" -I "{helper_path}"')
         hosts = ("github.com", "gist.github.com")
@@ -1540,7 +1576,7 @@ def merge_settings(existing, machine, home, *, statusline_available=True, instal
     update_statusline_refresh(settings.get("statusLine"), progress_line, statusline_available)
     hooks = ensure_dict(settings, "hooks")
     hook_dir = home / ".claude" / "hooks"
-    interpreter = Path(sys.executable)
+    interpreter = sys.executable
 
     pre = hooks.get("PreToolUse")
     if not isinstance(pre, list):
@@ -1760,6 +1796,7 @@ OWNER_ONLY_EXCLUDED = frozenset(item.casefold() for item in (
 
 
 PLAN_TOOLS_EXCLUDED = (
+    "tools/outside_review.py", "tools/outside_review_test.py", "claude/skills/outside-review/", "claude/skills/sky/",
     "tools/masterplan.py", "tools/masterplan_registry.py", "tools/masterplan_test.py",
     "tools/daily_collect.py", "tools/daily_collect_test.py", "tools/project_init.py",
     "tools/project_init_test.py", "tools/transcripts.py", "tools/transcripts_test.py",
@@ -1950,7 +1987,7 @@ def bundle_install_text(name, date, commit, gate_record, *, harvest=True, design
     design_step = ""
     if design:
         interpreter = quoted_command_path((machine or {}).get("python", "python"))
-        design_step = f"{real_run_step + 1}. Design renders need Playwright: run {interpreter} -m pip install playwright, then {interpreter} -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is.\n"
+        design_step = f"{real_run_step + 1}. Design renders need Playwright: run {interpreter} -m pip install playwright, then {interpreter} -m playwright install chromium, with the interpreter the machine file names; install.py prints design: Playwright ... ready once it is, and where pip refuses the first command because the interpreter is externally managed, the design line install.py prints carries the flag to add.\n"
     restart = f"{real_run_step + 1 + int(design)}." + restart[2:]
     return (
         f"{heading}"
@@ -2352,6 +2389,7 @@ def build_bundle(options):
         validate_statusline_weather(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         validate_proxy(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         validate_remote(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
+        validate_outside_review(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         validate_gh_accounts(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         packs = validate_packs(machine, options["repo"], lambda key: local_relative if key in local_machine else f"machines/{name}.json")
         bundle_excluded = validate_bundle_exclude(machine, lambda key: local_relative if key in local_machine else f"machines/{name}.json")
@@ -2502,7 +2540,7 @@ def install_git_hooks(options):
     if not git_directory.is_dir():
         raise ValueError(f"git hooks repo does not contain .git: {repository}")
 
-    interpreter = str(Path(sys.executable).resolve()).replace("\\", "/")
+    interpreter = interpreter_path(sys.executable)
     guard = str(
         options["home"] / ".claude" / "hooks" / "commit_msg_guard.py"
     ).replace("\\", "/")
@@ -2590,6 +2628,7 @@ def install(options):
         validate_statusline_weather(machine, sources.__getitem__)
         validate_proxy(machine, sources.__getitem__)
         validate_remote(machine, sources.__getitem__)
+        validate_outside_review(machine, sources.__getitem__)
         key = proxy_key(machine, options["home"], options["dry_run"])
         proxy_conflicts = proxy_launcher_conflicts(machine, options["home"])
         if proxy_conflicts and not options["dry_run"]:
@@ -2669,7 +2708,11 @@ def install(options):
             )
     codex_agents = options["repo"] / "codex" / "AGENTS.md"
     if codex_agents.is_file():
-        installer.copy_file(codex_agents, options["home"] / ".codex" / "AGENTS.md")
+        codex_destination = options["home"] / ".codex" / "AGENTS.md"
+        if any(item.casefold() == "codex/" for item in machine.get("bundle_exclude", [])):
+            installer.action(codex_destination, "skipped (codex/ is excluded for this machine)")
+        else:
+            installer.copy_file(codex_agents, codex_destination)
 
     settings_path = options["home"] / ".claude" / "settings.json"
     existing_settings = read_json(settings_path) if settings_path.is_file() else {}

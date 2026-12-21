@@ -66,20 +66,20 @@ class RemotePromptTest(unittest.TestCase):
         self.assertEqual(self.invoke("hello")[0], 0)
         self.assertEqual(self.process.call_args.args[0], [
             "ssh", "-o", "BatchMode=yes", "test-alias",
-            "zsh -ic " + shlex.quote("cd ~/work/repo && claude -p --output-format json --model claude-opus-5-5" + SYSTEM_SUFFIX),
+            "zsh -ic " + shlex.quote("cd ~/work/repo && claude -p --output-format json --model claude-opus-5-6" + SYSTEM_SUFFIX),
         ])
         self.assertEqual(self.process.call_args.kwargs, {"input": b"hello", "capture_output": True, "timeout": 600})
 
     def test_ssh_without_shell(self):
         self.assertEqual(self.invoke("hello", "world")[0], 0)
-        self.assertEqual(self.process.call_args.args[0][-1], "cd ~/work/repo && claude -p --output-format json --model claude-opus-5-5" + SYSTEM_SUFFIX)
+        self.assertEqual(self.process.call_args.args[0][-1], "cd ~/work/repo && claude -p --output-format json --model claude-opus-5-6" + SYSTEM_SUFFIX)
         self.assertEqual(self.process.call_args.kwargs["input"], b"hello world")
 
     def test_remote_paths_quote_spaces_and_keep_tilde(self):
         self.configure({"ssh": "test-alias", "cwd": "~/a b's", "claude": "~/bin/claude-proxy"})
         self.invoke("hello")
         self.assertEqual(self.process.call_args.args[0][-1],
-                         "cd ~/" + shlex.quote("a b's") + " && ~/bin/claude-proxy -p --output-format json --model claude-opus-5-5" + SYSTEM_SUFFIX)
+                         "cd ~/" + shlex.quote("a b's") + " && ~/bin/claude-proxy -p --output-format json --model claude-opus-5-6" + SYSTEM_SUFFIX)
 
     def test_ssh_rejects_windows_cwd_override(self):
         for cwd in ("C:/Program Files/Git/srv/app", "f:folder", "C:\\Users\\test", "folder\\child"):
@@ -107,7 +107,7 @@ class RemotePromptTest(unittest.TestCase):
             self.assertEqual(self.invoke("hello")[0], 0)
             self.assertEqual(os.environ["CLAUDECODE"], "1")
         self.which.assert_called_once_with(str(Path("~/bin/claude").expanduser()))
-        self.assertEqual(self.process.call_args.args[0], ["/resolved/claude", "-p", "--output-format", "json", "--model", "claude-opus-5-5", *SYSTEM_FLAGS])
+        self.assertEqual(self.process.call_args.args[0], ["/resolved/claude", "-p", "--output-format", "json", "--model", "claude-opus-5-6", *SYSTEM_FLAGS])
         kwargs = self.process.call_args.kwargs
         self.assertEqual(kwargs["cwd"], str(Path.home()))
         self.assertNotIn("CLAUDECODE", kwargs["env"])
@@ -118,7 +118,7 @@ class RemotePromptTest(unittest.TestCase):
         self.configure({})
         self.assertEqual(self.invoke("hello")[0], 0)
         argv = self.process.call_args.args[0]
-        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-5")
+        self.assertEqual(argv[argv.index("--model") + 1], "claude-opus-5-6")
         self.assertEqual(argv.index("--model"), argv.index("--output-format") + 2)
 
     def test_model_override_in_generated_argv(self):
@@ -155,7 +155,7 @@ class RemotePromptTest(unittest.TestCase):
         self.assertEqual(self.process.call_args.kwargs["timeout"], 12)
         self.invoke("hello", "--permission-mode", "auto", "--max-turns", "5", "--max-budget-usd", "1.25", "--timeout", "20", "--cwd", "/tmp")
         self.assertEqual(self.process.call_args.args[0][-1],
-                         "cd /tmp && claude -p --output-format json --model claude-opus-5-5 --permission-mode auto --max-turns 5 --max-budget-usd 1.25" + SYSTEM_SUFFIX)
+                         "cd /tmp && claude -p --output-format json --model claude-opus-5-6 --permission-mode auto --max-turns 5 --max-budget-usd 1.25" + SYSTEM_SUFFIX)
         self.assertEqual(self.process.call_args.kwargs["timeout"], 20)
 
     def test_continue(self):
@@ -450,7 +450,7 @@ class RemotePromptTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertRegex(run, r"^\d{8}-\d{6}-[0-9a-f]{4}$")
         root = "~/.claude/local/remote-runs/" + run
-        worker = f"zsh -ic {shlex.quote('cd ~ && claude -p --output-format json --model claude-opus-5-5' + SYSTEM_SUFFIX)} < {root}.prompt > {root}.json 2> {root}.err; echo $? > {root}.done"
+        worker = f"zsh -ic {shlex.quote('cd ~ && claude -p --output-format json --model claude-opus-5-6' + SYSTEM_SUFFIX)} < {root}.prompt > {root}.json 2> {root}.err; echo $? > {root}.done"
         self.assertEqual(self.process.call_args.args[0][-1],
                          f"mkdir -p ~/.claude/local/remote-runs && cat > {root}.prompt && "
                          f"(nohup sh -c {shlex.quote(worker)} > /dev/null 2>&1 &) && echo {run}")
@@ -464,7 +464,7 @@ class RemotePromptTest(unittest.TestCase):
         _, stdout, _ = self.invoke("hello", "--detach")
         self.assertEqual(self.process.call_args.kwargs["input"], b"hello")
         root = "~/.claude/local/remote-runs/" + stdout.strip()
-        worker = f"sh -c {shlex.quote('cd ~/work/repo && claude -p --output-format json --model claude-opus-5-5' + SYSTEM_SUFFIX)} < {root}.prompt > {root}.json 2> {root}.err; echo $? > {root}.done"
+        worker = f"sh -c {shlex.quote('cd ~/work/repo && claude -p --output-format json --model claude-opus-5-6' + SYSTEM_SUFFIX)} < {root}.prompt > {root}.json 2> {root}.err; echo $? > {root}.done"
         self.assertIn("nohup sh -c " + shlex.quote(worker), self.process.call_args.args[0][-1])
 
     def test_local_detach(self):
@@ -706,7 +706,7 @@ class RemotePromptTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(stderr, "")
         self.assertEqual(shlex.split(stdout.splitlines()[0]), [
-            "ssh", "-o", "BatchMode=yes", "test-alias", "cd ~/work/repo && claude -p --output-format json --model claude-opus-5-5" + SYSTEM_SUFFIX,
+            "ssh", "-o", "BatchMode=yes", "test-alias", "cd ~/work/repo && claude -p --output-format json --model claude-opus-5-6" + SYSTEM_SUFFIX,
         ])
         self.assertIn("prompt length: 5", stdout)
         self.assertNotIn("hello", stdout)

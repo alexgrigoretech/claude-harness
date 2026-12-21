@@ -50,7 +50,7 @@ DEFAULT_REVIEWERS = [
         ),
         "stdin": True,
     },
-    {"name": "sonnet", "cmd": 'claude -p --model claude-sonnet-5-5 --effort medium --no-session-persistence --max-turns 1 --tools "" --append-system-prompt "Reply with the JSON findings array only, no prose."', "stdin": True},
+    {"name": "sonnet", "cmd": 'claude -p --model claude-sonnet-5-6 --effort medium --no-session-persistence --max-turns 1 --tools "" --append-system-prompt "Reply with the JSON findings array only, no prose."', "stdin": True},
     {"name": "haiku", "cmd": 'claude -p --model claude-haiku-5-5 --no-session-persistence --max-turns 1 --tools "" --append-system-prompt "Reply with the JSON findings array only, no prose."', "stdin": True, "optional": True},
     {
         "name": "kimi",

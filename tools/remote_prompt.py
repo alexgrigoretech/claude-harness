@@ -155,7 +155,7 @@ def session_flags(args, entry, session_id):
 
 
 def claude_flags(args, entry, session_id):
-    flags = ["-p", "--output-format", "json", "--model", entry.get("model", "claude-opus-5-5").strip(), *session_flags(args, entry, session_id)]
+    flags = ["-p", "--output-format", "json", "--model", entry.get("model", "claude-opus-5-6").strip(), *session_flags(args, entry, session_id)]
     if not args.no_preamble:
         flags.extend(["--append-system-prompt", HEADLESS_PREAMBLE])
     return flags
